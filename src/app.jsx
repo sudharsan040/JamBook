@@ -5826,7 +5826,7 @@ function showOverlayVisual(cue, prev, now) {
 // Draws the current cue. Updates the DOM straight from requestAnimationFrame
 // instead of React state, so 60fps beats don't re-render anything.
 function ShowScreen({ cue, overlay, seat, skewRef, className }) {
-  const rootRef = React.useRef(null), imgRef = React.useRef(null), textRef = React.useRef(null);
+  const rootRef = React.useRef(null), imgRef = React.useRef(null), bgImgRef = React.useRef(null), textRef = React.useRef(null);
   const st = React.useRef({
     cue: null, prev: { bg: [0, 0, 0] }, last: { bg: [0, 0, 0] },
     ov: null, ovPrev: null, ovLast: null,
@@ -5858,13 +5858,23 @@ function ShowScreen({ cue, overlay, seat, skewRef, className }) {
         s.ovLast = o;
         const [r, g, b] = v.bg;
         root.style.background = `rgb(${r | 0},${g | 0},${b | 0})`;
-        const im = imgRef.current;
+        const im = imgRef.current, bgIm = bgImgRef.current;
         if (im) {
           if (v.img) {
-            if (im.dataset.src !== v.img) { im.dataset.src = v.img; im.src = v.img; }
+            if (im.dataset.src !== v.img) { im.dataset.src = v.img; im.src = v.img; if (bgIm) bgIm.src = v.img; }
+            // "smart": fill the screen when the picture's shape is close to the
+            // screen's, otherwise show it whole over a blurred copy of itself
+            // (same cached file — no extra download) so there are no black bars.
+            let fit = v.fit || "smart";
+            if (fit === "smart") {
+              const nw = im.naturalWidth, nh = im.naturalHeight, rw = root.clientWidth, rh = root.clientHeight;
+              if (nw && nh && rw && rh) { const ia = nw / nh, ra = rw / rh; fit = Math.max(ia / ra, ra / ia) <= 1.35 ? "cover" : "contain"; }
+              else fit = "contain";
+            }
             im.style.display = "block";
-            im.style.objectFit = v.fit || "cover";
-          } else im.style.display = "none";
+            im.style.objectFit = fit;
+            if (bgIm) bgIm.style.display = fit === "contain" ? "block" : "none";
+          } else { im.style.display = "none"; if (bgIm) bgIm.style.display = "none"; }
         }
         const tx = textRef.current;
         if (tx) {
@@ -5885,6 +5895,7 @@ function ShowScreen({ cue, overlay, seat, skewRef, className }) {
   }, []);
   return (
     <div ref={rootRef} className={className} style={{ background: "#000", overflow: "hidden" }}>
+      <img ref={bgImgRef} alt="" draggable="false" style={{ display: "none", position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", filter: "blur(28px) brightness(.55)", transform: "scale(1.15)" }}/>
       <img ref={imgRef} alt="" draggable="false" style={{ display: "none", position: "absolute", inset: 0, width: "100%", height: "100%" }}/>
       <div ref={textRef} style={{ display: "none", position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", textAlign: "center", padding: "0 6%", fontWeight: 800, lineHeight: 1.05, textShadow: "0 0 14px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.6)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}/>
     </div>
@@ -6013,7 +6024,7 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   const [textColor, setTextColor] = React.useState("#ffffff");
   const [secs, setSecs] = React.useState(10);
   const [endText, setEndText] = React.useState("GO! 🎉");
-  const [fit, setFit] = React.useState("cover");
+  const [fit, setFit] = React.useState("smart");
   const [imgs, setImgs] = React.useState([]);
   const [imgBusy, setImgBusy] = React.useState(false);
   const [imgErr, setImgErr] = React.useState(null);
@@ -6287,8 +6298,9 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
             <button disabled={!imgs.length} onClick={() => onPreload(imgs.map(i => i.url))} className={btn}>⬇ Preload to all phones</button>
             <button disabled={!imgs.length} onClick={clearImgs} className="text-xs px-3 py-1.5 rounded-lg border border-[#2e2e44] text-gray-500 hover:text-red-400 hover:border-red-500/40 transition-all disabled:opacity-40">Clear all</button>
             <span className="flex items-center gap-1.5 text-xs text-gray-500 ml-auto">
-              <button onClick={() => setFit("cover")} className={chip(fit === "cover")}>Fill</button>
-              <button onClick={() => setFit("contain")} className={chip(fit === "contain")}>Fit</button>
+              <button onClick={() => setFit("smart")} className={chip(fit === "smart")} title="Fills the screen when the shape matches, otherwise shows the whole picture">Auto</button>
+              <button onClick={() => setFit("cover")} className={chip(fit === "cover")} title="Always fill the screen (crops the edges)">Fill</button>
+              <button onClick={() => setFit("contain")} className={chip(fit === "contain")} title="Always show the whole picture">Fit</button>
             </span>
           </div>
           {imgs.length === 0
