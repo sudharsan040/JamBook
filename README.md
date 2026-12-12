@@ -342,6 +342,34 @@ Pictures are shrunk in the browser to about 150 KB before upload. Anyone can *vi
 only inside its own folder; files are capped at 300 KB and must be images. Use **Clear
 all** after a show to keep storage empty.
 
+### Optional: the view-only Broadcast link (`?watch=`)
+Folder **Share** → **📺 Broadcast link**. It opens a page with no login and no controls:
+the song list, the live lyrics whenever you open a song, the spin wheel when you spin,
+the thank-you popup and the ✨ light show. Run this once in the Supabase SQL editor — it
+lets that page read just the song titles (never lyrics or anything else) for a folder
+that has a broadcast room:
+
+```sql
+create or replace function public.watch_folder(p_room text)
+returns table (name text, songs jsonb)
+language sql stable security definer set search_path = public
+as $$
+  select f.name,
+         coalesce((
+           select jsonb_agg(jsonb_build_object(
+                    'id', t.s->'id', 'title', t.s->'title', 'artist', t.s->'artist',
+                    'singer', t.s->'singer', 'movie', t.s->'movie', 'album', t.s->'album',
+                    'completed', t.s->'completed') order by t.n)
+           from jsonb_array_elements(f.songs) with ordinality as t(s, n)
+         ), '[]'::jsonb)
+  from public.folders f
+  where f.broadcast_room = p_room
+  limit 1;
+$$;
+
+grant execute on function public.watch_folder(text) to anon, authenticated;
+```
+
 ### Making changes
 Edit `src/app.jsx` and commit. The GitHub Action automatically:
 1. Installs esbuild + react + react-dom

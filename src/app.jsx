@@ -2941,6 +2941,17 @@ function SettingsModal({ onClose, showToast }) {
 
 function ShareModal({folder, user, onClose, showToast, folderSongs, onPersistRoom, onShareCodePersisted}) {
   const [shareUrl, setShareUrl] = React.useState("Generating link…");
+  const [watchUrl, setWatchUrl] = React.useState("Generating link…");
+  // One room per folder, created once and saved the first time a link needs it.
+  const roomRef = React.useRef(folder.broadcastRoom || newBroadcastRoom());
+  const roomSavedRef = React.useRef(!!folder.broadcastRoom);
+  const ensureRoom = () => {
+    if (!roomSavedRef.current && onPersistRoom) { roomSavedRef.current = true; onPersistRoom(folder.id, roomRef.current); }
+    return roomRef.current;
+  };
+  React.useEffect(() => {
+    setWatchUrl(`${window.location.origin + window.location.pathname}?watch=${ensureRoom()}`);
+  }, [folder.id]);
   React.useEffect(() => {
     let alive = true;
     (async () => {
@@ -2949,8 +2960,7 @@ function ShareModal({folder, user, onClose, showToast, folderSongs, onPersistRoo
         if (alive) setShareUrl(`${base}?share=${folder.shareCode}`);
         return;
       }
-      const room = folder.broadcastRoom || newBroadcastRoom();
-      if (!folder.broadcastRoom && onPersistRoom) onPersistRoom(folder.id, room);
+      const room = ensureRoom();
       const { url, shareCode } = await encodeShareLink({ ...folder, broadcastRoom: room }, user, folderSongs || []);
       if (alive) {
         setShareUrl(url);
@@ -2963,6 +2973,12 @@ function ShareModal({folder, user, onClose, showToast, folderSongs, onPersistRoo
   const copy = () => {
     navigator.clipboard.writeText(shareUrl)
       .then(() => showToast("Share link copied!"))
+      .catch(() => showToast("Copy failed — select & copy manually"));
+  };
+
+  const copyWatch = () => {
+    navigator.clipboard.writeText(watchUrl)
+      .then(() => showToast("Broadcast link copied!"))
       .catch(() => showToast("Copy failed — select & copy manually"));
   };
 
@@ -2990,7 +3006,16 @@ function ShareModal({folder, user, onClose, showToast, folderSongs, onPersistRoo
         <p className="text-sm text-gray-400 mb-1">Folder: <span className="text-amber-300 font-medium">{folder.name}</span></p>
         <p className="text-xs text-gray-600 mb-5">{folderSongs?.length || 0} songs · owned by {user.username}</p>
 
-        <p className="text-xs text-gray-500 mb-2">Anyone with this link can import your folder</p>
+        <div className="mb-5 pb-5 border-b border-[#1e1e2e]">
+          <p className="text-sm font-semibold text-white mb-1">📺 Broadcast link <span className="text-xs font-normal text-emerald-400">view only</span></p>
+          <p className="text-xs text-gray-500 mb-2">For your audience: they see the song list, then the lyrics whenever you open a song — and the spin when you spin. They can't edit or change anything, and need no account.</p>
+          <textarea readOnly value={watchUrl} onFocus={e => e.target.select()} rows={2}
+            className="w-full bg-[#0d0d18] border border-[#2e2e44] rounded-xl px-3 py-2 text-emerald-300 text-xs font-mono mb-2 resize-none break-all"/>
+          <button onClick={copyWatch}
+            className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-semibold transition-all">📋 Copy Broadcast Link</button>
+        </div>
+
+        <p className="text-xs text-gray-500 mb-2">Share a copy — anyone with this link can import your folder</p>
         <textarea
           readOnly
           value={shareUrl}
@@ -4345,6 +4370,10 @@ function LyricsEditorModal({ initialSong, mode, onSave, onClose, folders, needsF
   );
 }
 
+// Set by App while broadcasting; lets the wheel announce each spin (and its
+// result) to the audience's watch page without threading props through.
+const spinSender = { fn: null };
+
 // ─── Spin Wheel Modal ─────────────────────────────────────────────────
 // Pick 3–5 songs, spin a wheel, let it land on one and open its lyrics.
 function SpinWheelModal({ songs: rawSongs, numbers: rawNumbers, onOpenSong, onClose }) {
@@ -4415,6 +4444,7 @@ function SpinWheelModal({ songs: rawSongs, numbers: rawNumbers, onOpenSong, onCl
     let delta = desiredMod - currentMod;
     if (delta < 0) delta += 360;
     pendingWinnerRef.current = selectedSongs[winnerIndex];
+    if (spinSender.fn) spinSender.fn({ items: selectedSongs.map(x => ({ n: songToNumber[x.id], title: x.title })), winnerIndex, showNames });
     setSpinning(true);
     setRotation(r => r + 4 * 360 + delta); // a few full spins + land on winner
   };
@@ -6331,6 +6361,388 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   );
 }
 
+// ─── Watch page (?watch=<room>) — the view-only audience link ─────────────
+// No login, no app chrome: the song list, the live lyrics whenever the
+// broadcaster opens a song, the spin wheel when they spin, the thank-you
+// popup and the ✨ light show. It can't change anything. The list comes from
+// a small read-only function (see README); lyrics ride along on the
+// broadcast itself, so a viewer costs almost nothing.
+async function fetchWatchFolder(room) {
+  if (!HAS_SUPABASE || !room) return null;
+  try {
+    const { data, error } = await sb.rpc("watch_folder", { p_room: room });
+    if (!error) {
+      if (!data || !data.length) return null;
+      return { name: data[0].name, songs: data[0].songs || [] };
+    }
+  } catch {}
+  // Before the README's SQL step has been run: read the row directly (heavier).
+  try {
+    const { data } = await sb.from("folders").select("name,songs").eq("broadcast_room", room).limit(1).maybeSingle();
+    if (data) return {
+      name: data.name,
+      songs: (data.songs || []).map(s => ({ id: s.id, title: s.title, artist: s.artist, singer: s.singer, movie: s.movie, album: s.album, completed: s.completed })),
+    };
+  } catch {}
+  return null;
+}
+
+// Same rules as the app's own show handling: per-layer ordering, stopped
+// shows never revive.
+function showMergeState(prev, inc, endedSids) {
+  if (!inc || !inc.on) return prev.on ? { on: false } : prev;
+  if (endedSids.has(inc.sid)) return prev;
+  const newer = (cur, next) => next && (!cur || (next.n || 0) > (cur.n || 0));
+  if (prev.on && prev.sid === inc.sid) {
+    const cue = newer(prev.cue, inc.cue) ? inc.cue : prev.cue;
+    const overlay = newer(prev.overlay, inc.overlay) ? inc.overlay : prev.overlay;
+    if (cue === prev.cue && overlay === prev.overlay) return prev;
+    return { ...prev, cue, overlay };
+  }
+  return { on: true, sid: inc.sid, cue: inc.cue || null, overlay: inc.overlay || null, images: inc.images || [], startedAt: Date.now() };
+}
+
+// A read-only copy of the host's spin wheel; it spins when the host's does
+// and lands on the same song (the host sends the result with the spin).
+function WatchSpin({ spin, onDone }) {
+  const items = spin.items, n = items.length || 1, seg = 360 / n;
+  const [rot, setRot] = React.useState(0);
+  const [landed, setLanded] = React.useState(false);
+  React.useEffect(() => {
+    const mid = spin.winnerIndex * seg + seg / 2;
+    const t1 = setTimeout(() => setRot(4 * 360 + ((360 - mid) % 360)), 60);
+    const t2 = setTimeout(() => setLanded(true), 2300);
+    const t3 = setTimeout(onDone, 10000);
+    return () => { clearTimeout(t1); clearTimeout(t2); clearTimeout(t3); };
+  }, [spin.key]);
+  const size = 220, c = size / 2, r = size / 2 - 6;
+  const pt = (a) => { const rad = (a - 90) * Math.PI / 180; return { x: c + r * Math.cos(rad), y: c + r * Math.sin(rad) }; };
+  const wedge = (a0, a1) => { const s = pt(a1), e = pt(a0); return `M ${c} ${c} L ${s.x} ${s.y} A ${r} ${r} 0 ${a1 - a0 <= 180 ? 0 : 1} 0 ${e.x} ${e.y} Z`; };
+  const winner = items[spin.winnerIndex];
+  return (
+    <div className="fixed inset-0 z-[250] flex items-center justify-center bg-black/80 backdrop-blur-sm px-6">
+      <div className="flex flex-col items-center">
+        <div className="text-lg font-bold text-white mb-4">🎡 Spinning…</div>
+        <div className="relative" style={{ width: size, height: size }}>
+          <div className="absolute left-1/2 -top-1 -translate-x-1/2 z-10"
+            style={{ width: 0, height: 0, borderLeft: "10px solid transparent", borderRight: "10px solid transparent", borderTop: "16px solid #f9a8d4" }}/>
+          <svg width={size} height={size} style={{ transform: `rotate(${rot}deg)`, transition: "transform 2s cubic-bezier(.15,.65,.15,1)" }}>
+            {items.map((it, i) => {
+              const a0 = i * seg, a1 = (i + 1) * seg, lp = pt(a0 + seg / 2);
+              const lx = c + (lp.x - c) * 0.6, ly = c + (lp.y - c) * 0.6;
+              return (
+                <g key={i}>
+                  <path d={wedge(a0, a1)} fill={AVATAR_COLORS[i % AVATAR_COLORS.length]} stroke="#0d0d18" strokeWidth="2"/>
+                  <text x={lx} y={ly} fill="white" fontSize={spin.showNames ? "10" : "15"} fontWeight="700" textAnchor="middle" dominantBaseline="middle">
+                    {spin.showNames ? (it.title || "").slice(0, 12) : `#${it.n}`}
+                  </text>
+                </g>
+              );
+            })}
+            <circle cx={c} cy={c} r="10" fill="#0d0d18" stroke="#d97706" strokeWidth="2"/>
+          </svg>
+        </div>
+        <div className="mt-5 h-16 text-center">
+          {landed && winner && (
+            <>
+              <div className="text-sm text-gray-400">🎉 Landed on</div>
+              <div className="text-lg font-bold text-amber-300">{winner.title}</div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Lyrics for the song the broadcaster has open — read-only, with the two
+// things an audience member actually needs: text size and language.
+function WatchLyrics({ song, tick }) {
+  const [lyricsData, setLyricsData] = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+  const [notFound, setNotFound] = React.useState(false);
+  const [script, setScript] = React.useState("roman");
+  const [googleRoman, setGoogleRoman] = React.useState(null);
+  const [scale, setScale] = React.useState(() => LS.get("jb_watch_scale", 1));
+  const scrollRef = React.useRef(null);
+  const setSize = (v) => { const s = Math.max(0.7, Math.min(2.2, Math.round(v * 10) / 10)); setScale(s); LS.set("jb_watch_scale", s); };
+
+  React.useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    setGoogleRoman(null);
+    if (song.customLyrics || song.customLyricsRoman) {
+      setLyricsData({ lyrics: song.customLyrics || song.customLyricsRoman || "", source: "custom" });
+      setLoading(false); setNotFound(false);
+      return;
+    }
+    const cached = getCachedLyrics(song.id);
+    if (cached) {
+      setLyricsData(cached); setLoading(false); setNotFound(false);
+      if (cached.googleRoman) setGoogleRoman(cached.googleRoman);
+      return;
+    }
+    // Joined mid-song: the broadcast's lyrics already went out, so fetch them.
+    let alive = true;
+    setLyricsData(null); setLoading(true); setNotFound(false);
+    fetchLyricsRace(song.artist, song.title, song.album).then(res => {
+      if (!alive) return;
+      if (res) { setLyricsData(res); setCachedLyrics(song.id, res); } else setNotFound(true);
+      setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [song.id, song.customLyrics, song.customLyricsRoman, tick]);
+
+  const preRoman = !!lyricsData?.alreadyRomanized;
+  const nativeScript = (!preRoman && lyricsData?.lyrics) ? detectScript(lyricsData.lyrics)
+                     : (lyricsData?.nativeLyrics ? detectScript(lyricsData.nativeLyrics) : null);
+  const canToggle = !!(lyricsData?.nativeLyrics || (nativeScript && !preRoman));
+
+  React.useEffect(() => {
+    if (!lyricsData?.lyrics || preRoman || !nativeScript || googleRoman) return;
+    let alive = true;
+    googleRomanize(lyricsData.lyrics).then(rm => { if (alive && rm) setGoogleRoman(rm); });
+    return () => { alive = false; };
+  }, [lyricsData, nativeScript, preRoman]);
+
+  const displayText = React.useMemo(() => {
+    if (!lyricsData?.lyrics) return null;
+    if (script === "native") return lyricsData.nativeLyrics || lyricsData.lyrics;
+    if (preRoman) return lyricsData.lyrics;
+    if (song.customLyricsRoman) return song.customLyricsRoman;
+    if (!nativeScript) return lyricsData.lyrics;
+    return googleRoman || transliterateLocal(lyricsData.lyrics);
+  }, [lyricsData, script, preRoman, nativeScript, googleRoman, song.customLyricsRoman]);
+  const stanzas = displayText ? parseStructured(displayText, { skipAutoNumber: true }) : [];
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0">
+      <div className="flex items-center gap-2 px-4 py-2 border-b border-[#1e1e2e] flex-shrink-0">
+        {canToggle && (
+          <div className="flex rounded-lg overflow-hidden border border-[#2e2e44] text-xs">
+            {[["roman", "Romanized"], ["native", "Native"]].map(([k, l]) => (
+              <button key={k} onClick={() => setScript(k)}
+                className={`px-3 py-1.5 ${script === k ? "bg-amber-600 text-white font-semibold" : "text-gray-400"}`}>{l}</button>
+            ))}
+          </div>
+        )}
+        <div className="flex items-center gap-1 ml-auto text-xs text-gray-400">
+          <button onClick={() => setSize(scale - 0.1)} className="px-2.5 py-1.5 rounded-lg border border-[#2e2e44] font-bold">A−</button>
+          <span className="w-10 text-center">{Math.round(scale * 100)}%</span>
+          <button onClick={() => setSize(scale + 0.1)} className="px-2.5 py-1.5 rounded-lg border border-[#2e2e44] font-bold">A+</button>
+        </div>
+      </div>
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-6 py-4">
+        {loading && <Spinner/>}
+        {!loading && notFound && <p className="text-center text-gray-500 text-sm py-16">Lyrics aren't available for this song.</p>}
+        {!loading && lyricsData?.lyrics && (
+          <div className="max-w-3xl mx-auto" style={{ "--lyrics-scale": scale }}>
+            {stanzas.map((stanza, i) => (
+              <div key={i} className="stanza">
+                {stanza.section && <div className={`stanza-section ${TAG_BG[stanza.section.tag] || TAG_BG.verse}`}>{stanza.section.label}</div>}
+                {stanza.lines.map((line, j) => line.kind === "blank"
+                  ? <div key={j} className="h-2"/>
+                  : <div key={j} className="stanza-line">{line.text}</div>)}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="h-16"/>
+      </div>
+    </div>
+  );
+}
+
+function WatchPage({ room }) {
+  const [info, setInfo] = React.useState(null);               // { name, songs }
+  const [status, setStatus] = React.useState("loading");      // loading | ready | missing
+  const [liveSong, setLiveSong] = React.useState(null);
+  const [screen, setScreen] = React.useState("list");         // list | song
+  const [hostOn, setHostOn] = React.useState(false);
+  const [tick, setTick] = React.useState(0);
+  const [spin, setSpin] = React.useState(null);
+  const [showThankYou, setShowThankYou] = React.useState(false);
+  const [audShow, setAudShow] = React.useState({ on: false });
+  const [showLeft, setShowLeft] = React.useState(false);
+  const audShowRef = React.useRef({ on: false });
+  const liveSongRef = React.useRef(null);
+  const infoRef = React.useRef(null);
+  const skewRef = React.useRef(null);
+  const endedSidsRef = React.useRef(new Set());
+  React.useEffect(() => { audShowRef.current = audShow; }, [audShow]);
+  React.useEffect(() => { liveSongRef.current = liveSong; }, [liveSong]);
+  React.useEffect(() => { infoRef.current = info; }, [info]);
+
+  // The song list — once, then a gentle refresh while the page is in view.
+  const loadList = React.useCallback(async () => {
+    const r = await fetchWatchFolder(room);
+    if (r) { setInfo(r); setStatus("ready"); }
+    else setStatus(s => (s === "ready" ? s : "missing"));
+  }, [room]);
+  React.useEffect(() => {
+    loadList();
+    const iv = setInterval(() => { if (document.visibilityState === "visible") loadList(); }, 60000);
+    return () => clearInterval(iv);
+  }, [loadList]);
+
+  // The live channel — the same room the broadcaster is on.
+  React.useEffect(() => {
+    if (!HAS_SUPABASE || !room) return;
+    const channel = sb.channel(`jambook-bc:${room}`, {
+      config: { broadcast: { self: false }, presence: { key: "w_" + Math.random().toString(36).slice(2, 10) } },
+    });
+    const merge = (inc) => setAudShow(prev => showMergeState(prev, inc, endedSidsRef.current));
+    channel
+      .on("presence", { event: "sync" }, () => {
+        const entries = Object.values(channel.presenceState()).flat();
+        const mod = entries.find(e => e && e.broadcasting);
+        setHostOn(!!mod);
+        if (mod) {
+          if (mod.song && (!liveSongRef.current || liveSongRef.current.id !== mod.song.id)) {
+            setLiveSong(mod.song); setScreen("song"); // joined (or missed a change): land on the live song
+          }
+          if (mod.show && mod.show.on) merge(mod.show);
+          else if (audShowRef.current.on && Date.now() - (audShowRef.current.startedAt || 0) > 5000) setAudShow({ on: false });
+        } else {
+          setAudShow(p => (p.on ? { on: false } : p));
+        }
+      })
+      .on("broadcast", { event: "moderator_start" }, () => setHostOn(true))
+      .on("broadcast", { event: "moderator_stop" }, () => { setHostOn(false); setAudShow({ on: false }); setSpin(null); })
+      .on("broadcast", { event: "song_change" }, ({ payload }) => {
+        if (!payload?.song) return;
+        if (payload.cachedLyrics) { try { setCachedLyrics(payload.song.id, payload.cachedLyrics); } catch {} }
+        setSpin(null); setHostOn(true);
+        setLiveSong(payload.song); setScreen("song");
+        if (!infoRef.current?.songs?.some(s => s.id === payload.song.id)) loadList(); // a request came in since the list loaded
+      })
+      .on("broadcast", { event: "source_change" }, ({ payload }) => {
+        if (!payload?.songId || !payload?.lyricsData) return;
+        try { setCachedLyrics(payload.songId, payload.lyricsData); } catch {}
+        setTick(t => t + 1);
+      })
+      .on("broadcast", { event: "lyrics_update" }, ({ payload }) => {
+        if (!payload?.songId || !payload?.patch) return;
+        setLiveSong(p => (p && p.id === payload.songId ? { ...p, ...payload.patch } : p));
+        try {
+          const ex = getCachedLyrics(payload.songId);
+          if (ex) setCachedLyrics(payload.songId, { ...ex, lyrics: payload.patch.customLyrics || ex.lyrics, googleRoman: null });
+        } catch {}
+        setTick(t => t + 1);
+      })
+      .on("broadcast", { event: "spin" }, ({ payload }) => {
+        if (payload?.items?.length) setSpin({ ...payload, key: Date.now() });
+      })
+      .on("broadcast", { event: "thank_you" }, () => setShowThankYou(true))
+      .on("broadcast", { event: "thank_you_close" }, () => setShowThankYou(false))
+      .on("broadcast", { event: "show_start" }, ({ payload }) => {
+        if (!payload?.sid) return;
+        skewRef.current = null;
+        merge({ on: true, sid: payload.sid, images: payload.images || [] });
+      })
+      .on("broadcast", { event: "show_cue" }, ({ payload }) => {
+        const c = payload?.cue;
+        if (!c) return;
+        const sample = Date.now() - c.t;
+        skewRef.current = skewRef.current == null ? sample : Math.min(skewRef.current, sample);
+        merge({ on: true, sid: c.sid, images: payload.images, ...(showLayerOf(c) === "overlay" ? { overlay: c } : { cue: c }) });
+      })
+      .on("broadcast", { event: "show_stop" }, ({ payload }) => {
+        const sid = payload?.sid || audShowRef.current.sid;
+        if (sid) endedSidsRef.current.add(sid);
+        setAudShow({ on: false });
+      })
+      .on("broadcast", { event: "show_preload" }, ({ payload }) => showPreloadImages(payload?.images))
+      .subscribe(async (st) => { if (st === "SUBSCRIBED") await channel.track({ username: "viewer", watcher: true }); });
+    return () => { try { sb.removeChannel(channel); } catch {} };
+  }, [room]);
+
+  React.useEffect(() => {
+    if (!audShow.on) return;
+    setShowLeft(false);
+    showPreloadImages(audShow.images);
+  }, [audShow.sid]);
+
+  const songs = info?.songs || [];
+  const liveIdx = liveSong ? songs.findIndex(s => s.id === liveSong.id) : -1;
+
+  let body;
+  if (status === "loading") {
+    body = <div className="flex-1 flex items-center justify-center"><Spinner/></div>;
+  } else if (status === "missing") {
+    body = (
+      <div className="flex-1 flex flex-col items-center justify-center text-center px-8">
+        <div className="text-4xl mb-3">📡</div>
+        <p className="text-gray-300 font-semibold">This broadcast link isn't working</p>
+        <p className="text-gray-500 text-sm mt-1">Ask the host for a fresh link.</p>
+      </div>
+    );
+  } else if (screen === "song" && liveSong) {
+    body = (
+      <>
+        <div className="px-3 sm:px-5 pt-3 pb-2 border-b border-[#1e1e2e] flex items-center gap-2 flex-shrink-0">
+          <button onClick={() => setScreen("list")} className="text-amber-400 text-sm px-2 py-1.5 rounded-lg border border-[#2e2e44] flex-shrink-0">☰ Songs</button>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-sm sm:text-lg font-bold text-white truncate flex items-center gap-1.5">
+              <span className="truncate">{liveSong.title}</span>
+              {hostOn && <span className="inline-block w-2 h-2 rounded-full bg-red-500 animate-pulse flex-shrink-0"/>}
+            </h1>
+            <div className="text-xs text-gray-500 truncate">
+              {liveSong.artist && `🎤 ${liveSong.artist}`}{liveIdx >= 0 && <span className="ml-2 text-amber-500">#{liveIdx + 1}</span>}
+            </div>
+          </div>
+        </div>
+        <WatchLyrics song={liveSong} tick={tick}/>
+      </>
+    );
+  } else {
+    body = (
+      <>
+        <div className="px-4 pt-4 pb-3 border-b border-[#1e1e2e] flex-shrink-0">
+          <div className="flex items-center gap-2">
+            <h1 className="text-base sm:text-xl font-bold text-white truncate flex-1">📁 {info.name}</h1>
+            <span className={`text-xs px-2.5 py-1 rounded-full border flex-shrink-0 ${hostOn ? "border-red-500/40 text-red-400" : "border-[#2e2e44] text-gray-500"}`}>
+              {hostOn ? "● Live" : "Waiting for the host"}
+            </span>
+          </div>
+          <p className="text-xs text-gray-500 mt-0.5">{songs.length} song{songs.length !== 1 ? "s" : ""} · view only — lyrics open here when the host opens a song</p>
+        </div>
+        <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
+          {liveSong && (
+            <button onClick={() => setScreen("song")}
+              className="w-full text-left px-4 py-3 rounded-xl border border-amber-500/50 bg-amber-500/10 text-amber-200 text-sm">
+              ▶ Now playing: <b>{liveSong.title}</b> <span className="text-amber-400/70">— tap to open</span>
+            </button>
+          )}
+          {songs.length === 0 && <p className="text-center text-gray-600 text-sm py-16">No songs yet.</p>}
+          {songs.map((s, i) => {
+            const live = liveSong && s.id === liveSong.id;
+            return (
+              <div key={s.id || i} className={`flex items-center gap-3 rounded-xl border px-3 py-2.5 ${live ? "border-amber-500/60 bg-amber-500/5" : "border-[#2e2e44] bg-[#1a1a2e]"} ${s.completed ? "opacity-50" : ""}`}>
+                <span className={`text-lg font-bold w-7 flex-shrink-0 ${live ? "text-amber-400" : "text-amber-800"}`}>{i + 1}</span>
+                <div className="min-w-0 flex-1">
+                  <div className={`text-sm font-semibold truncate ${s.completed ? "line-through text-gray-400" : "text-white"}`}>{s.title}</div>
+                  {(s.artist || s.singer) && <div className="text-xs text-gray-500 truncate">{s.artist || s.singer}</div>}
+                </div>
+                {live && <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-600/20 text-red-300 border border-red-500/40 flex-shrink-0">LIVE</span>}
+              </div>
+            );
+          })}
+          <div className="h-8"/>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <div className="flex flex-col bg-[#0f0f14] text-gray-200" style={{ height: "100dvh" }}>
+      {body}
+      {spin && <WatchSpin key={spin.key} spin={spin} onDone={() => setSpin(null)}/>}
+      {showThankYou && <ThankYouOverlay onClose={() => {}} canClose={false}/>}
+      {audShow.on && !showLeft && <ShowAudience key={audShow.sid} show={audShow} skewRef={skewRef} onLeave={() => setShowLeft(true)}/>}
+    </div>
+  );
+}
+
 // ─── App Root ─────────────────────────────────────────────────────────
 function App() {
   // ─── ALL HOOKS MUST BE DECLARED HERE, BEFORE ANY CONDITIONAL RETURNS ───
@@ -7523,6 +7935,12 @@ function App() {
   React.useEffect(() => { isBroadcastingRef.current = isBroadcasting; }, [isBroadcasting]);
   React.useEffect(() => { audShowRef.current = audShow; }, [audShow]);
   React.useEffect(() => { activeSongRef.current = activeSong; }, [activeSong]);
+  React.useEffect(() => {
+    spinSender.fn = isBroadcasting
+      ? (payload) => broadcastChannelRef.current?.send({ type: "broadcast", event: "spin", payload })
+      : null;
+    return () => { spinSender.fn = null; };
+  }, [isBroadcasting]);
   // A new show (new sid) resets "Leave", and its pictures start downloading
   // right away so the first picture cue never waits.
   React.useEffect(() => {
@@ -7906,9 +8324,11 @@ class ErrorBoundary extends React.Component {
 // audience song-request page. Checked once at mount, not inside App's state,
 // so a broken/expired token can never fall through into the authenticated UI.
 const requestToken = new URLSearchParams(window.location.search).get("request");
+// ?watch=<room> is the view-only broadcast link for the audience (see WatchPage).
+const watchRoom = new URLSearchParams(window.location.search).get("watch");
 
 ReactDOM.createRoot(document.getElementById("root")).render(
   <ErrorBoundary>
-    {requestToken ? <RequestSongPage token={requestToken}/> : <App/>}
+    {watchRoom ? <WatchPage room={watchRoom}/> : requestToken ? <RequestSongPage token={requestToken}/> : <App/>}
   </ErrorBoundary>
 );
