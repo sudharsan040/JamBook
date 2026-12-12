@@ -4551,13 +4551,16 @@ function SpinWheelModal({ songs: rawSongs, numbers: rawNumbers, onOpenSong, onCl
 
 function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCustom,onEditSong,
   onSpotify, spotifyBusy, spotifyNeedsSync, spotifyLive, onToggleSpotifyLive,
-  showPanel, showLive,
+  showPanel, showLive, folders, onAddToFolder,
   canBroadcast, isBroadcasting, onStartBroadcast, onStopBroadcast,
   broadcastModerator, followingBroadcast, onLeaveBroadcast, viewerCount,
   showToast, onPersistRequestToken, onPersistRequestCaps, onRefresh}) {
   const [showRequestLink, setShowRequestLink] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [tab, setTab] = React.useState(showLive ? "show" : "songs");
+  const [addMenuSong, setAddMenuSong] = React.useState(null); // song being copied to another folder
+  // All Songs fills itself automatically, so it isn't offered as a target.
+  const targetFolders = (folders || []).filter(f => f.id !== folder.id && f.name !== ALL_SONGS_NAME);
   // View-only sort — never changes the stored order of the folder.
   const [sortBy, setSortBy] = React.useState("added");
   const shownSongs = React.useMemo(() => {
@@ -4745,6 +4748,10 @@ function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCusto
                 <span title="Audience dislikes — a signal for songs to clear out"
                   className="text-xs text-orange-400 flex items-center gap-0.5 px-1.5">👎 {song.dislikes}</span>
               )}
+              {!audienceLocked && onAddToFolder && targetFolders.length > 0 && (
+                <button onClick={()=>setAddMenuSong(song)} title="Add to another folder"
+                  className="text-gray-600 hover:text-amber-400 text-sm px-1.5 transition-all">📁</button>
+              )}
               {!(broadcastModerator && !isBroadcasting) && (
                 <button onClick={()=>onEditSong(song)} title="Edit lyrics"
                   className="text-gray-600 hover:text-amber-400 text-sm px-1.5 transition-all">✎</button>
@@ -4757,6 +4764,34 @@ function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCusto
           </div>
         ))}
       </div>
+      )}
+      {addMenuSong && (
+        <div className="modal-overlay" onClick={()=>setAddMenuSong(null)}>
+          <div className="modal-box" style={{width: 340}} onClick={e=>e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-1">
+              <h3 className="text-base font-bold text-white">Add to folder</h3>
+              <button onClick={()=>setAddMenuSong(null)} className="text-gray-500 hover:text-white text-xl">✕</button>
+            </div>
+            <p className="text-xs text-gray-500 mb-4 truncate">{addMenuSong.title}</p>
+            <div className="space-y-1.5 max-h-72 overflow-y-auto">
+              {targetFolders.map(f => {
+                const has = (f.songs || []).some(x => x.id === addMenuSong.id);
+                return (
+                  <button key={f.id} disabled={has}
+                    onClick={()=>{
+                      // Copy the song itself — not this folder's votes, completed flag or requester.
+                      const { completed, votes, dislikes, requestedBy, ...clean } = addMenuSong;
+                      onAddToFolder(f.id, clean);
+                      setAddMenuSong(null);
+                    }}
+                    className="w-full text-left px-4 py-2.5 rounded-xl border border-[#2e2e44] text-sm text-gray-300 hover:bg-amber-600/20 hover:text-amber-300 hover:border-amber-500/40 transition-all disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-gray-300">
+                    📁 {f.name}{has && <span className="ml-2 text-xs text-gray-500">✓ already there</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       )}
       {showRequestLink && (
         <RequestLinkModal folder={folder} onClose={()=>setShowRequestLink(false)}
@@ -8214,6 +8249,8 @@ function App() {
           <FolderView
             folder={activeFolder} songs={folderSongs} vibeSong={vibeSong}
             showLive={!!hostShow?.on}
+            folders={folders}
+            onAddToFolder={user?.isGuest ? undefined : addToFolder}
             showPanel={(canBroadcast && HAS_SUPABASE)
               ? <ShowPanel user={user} show={hostShow} viewerCount={viewerCount} onStart={startShow} onStop={stopShow} onCue={sendShowCue} onPreload={hostPreloadShow} showToast={showToast}/>
               : null}
