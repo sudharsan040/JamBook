@@ -6563,6 +6563,11 @@ function WatchPage({ room }) {
   const [showThankYou, setShowThankYou] = React.useState(false);
   const [audShow, setAudShow] = React.useState({ on: false });
   const [showLeft, setShowLeft] = React.useState(false);
+  // The RubberBand splash stays up until the list has loaded AND the live
+  // channel has had a moment to say whether a song is already on (so a
+  // viewer lands straight on the lyrics instead of flashing the list first).
+  const [minDone, setMinDone] = React.useState(false);
+  const [syncWait, setSyncWait] = React.useState(true);
   const audShowRef = React.useRef({ on: false });
   const liveSongRef = React.useRef(null);
   const infoRef = React.useRef(null);
@@ -6571,6 +6576,11 @@ function WatchPage({ room }) {
   React.useEffect(() => { audShowRef.current = audShow; }, [audShow]);
   React.useEffect(() => { liveSongRef.current = liveSong; }, [liveSong]);
   React.useEffect(() => { infoRef.current = info; }, [info]);
+  React.useEffect(() => {
+    const t1 = setTimeout(() => setMinDone(true), 1200);
+    const t2 = setTimeout(() => setSyncWait(false), 2500); // don't wait forever on a slow connection
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, []);
 
   // The song list — once, then a gentle refresh while the page is in view.
   const loadList = React.useCallback(async () => {
@@ -6596,6 +6606,7 @@ function WatchPage({ room }) {
         const entries = Object.values(channel.presenceState()).flat();
         const mod = entries.find(e => e && e.broadcasting);
         setHostOn(!!mod);
+        setSyncWait(false);
         if (mod) {
           if (mod.song && (!liveSongRef.current || liveSongRef.current.id !== mod.song.id)) {
             setLiveSong(mod.song); setScreen("song"); // joined (or missed a change): land on the live song
@@ -6666,8 +6677,8 @@ function WatchPage({ room }) {
   const liveIdx = liveSong ? songs.findIndex(s => s.id === liveSong.id) : -1;
 
   let body;
-  if (status === "loading") {
-    body = <div className="flex-1 flex items-center justify-center"><Spinner/></div>;
+  if (status === "loading" || !minDone || syncWait) {
+    return <ShareLoadingSplash/>;
   } else if (status === "missing") {
     body = (
       <div className="flex-1 flex flex-col items-center justify-center text-center px-8">
