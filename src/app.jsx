@@ -3312,11 +3312,17 @@ function partitionCompleted(songs) {
 
 // Queue search — matches by exact queue number OR a substring of the title/artist.
 // Scoped to whatever list it's given (a single folder's songs), never global search.
-function matchesQueueSearch(query, song, num) {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  if (String(num) === q) return true;
-  return (song.title || "").toLowerCase().includes(q) || (song.artist || song.singer || "").toLowerCase().includes(q);
+// Queue search looks at the song TITLE only. Case, accents and punctuation
+// don't matter, and every word typed must appear in the title (any order),
+// so "po indru" or "neeyaga indru" both find "Po Indru Neeyaga (From …)".
+// (\p{M} keeps Tamil/Hindi vowel signs attached to their letters.)
+const searchNorm = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+function matchesQueueSearch(query, song) {
+  const words = searchNorm(query).split(" ").filter(Boolean);
+  if (!words.length) return true;
+  const title = searchNorm(song.title);
+  return words.every(w => title.includes(w));
 }
 
 function QueueSongRow({ song, i, isActive, onOpenSong, onToggleCompleted, folderId, canManage = true }) {
@@ -3495,7 +3501,7 @@ function FolderQueuePanel({folder,folderSongs,vibeSong,activeSongId,onOpenSong,o
       </div>
       <div className="px-3 py-2 border-b border-[#1a1a2a]">
         <input type="text" value={queueSearch} onChange={(e)=>setQueueSearch(e.target.value)}
-          placeholder="🔍 Search by name or number"
+          placeholder="🔍 Search song title"
           className="w-full text-xs bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-3 py-2 text-gray-200 placeholder-gray-600 focus:border-amber-500 focus:outline-none"/>
       </div>
       <div className="flex-1 overflow-y-auto py-3 px-2 space-y-1.5">
@@ -4057,7 +4063,7 @@ function LiveSongView({song,onBack,onAddToFolder,folders,activeFolder,folderSong
             </div>
             <div className="px-4 py-2.5 border-b border-[#1a1a2a]">
               <input type="text" value={queueSearch} onChange={(e)=>setQueueSearch(e.target.value)}
-                placeholder="🔍 Search by name or number"
+                placeholder="🔍 Search song title"
                 className="w-full text-xs bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-3 py-2 text-gray-200 placeholder-gray-600 focus:border-amber-500 focus:outline-none"/>
             </div>
             <div className="flex-1 overflow-y-auto py-3 px-2 space-y-1.5">
