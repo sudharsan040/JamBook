@@ -6333,6 +6333,10 @@ function App() {
   const [view,setView]                     = React.useState("search");
   const [activeSong,setActiveSong]         = React.useState(null);
   const [activeFolderId,setActiveFolderId] = React.useState(null);
+  // Where the open song was reached from ("folder" list or the "search" home),
+  // so the lyrics page's ← goes exactly one step back. Only set when coming
+  // from a non-song screen — hopping song-to-song via the queue keeps it.
+  const [songOrigin,setSongOrigin]         = React.useState(null);
   const [sidebarCollapsed,setSidebarCollapsed] = React.useState(false);
   const [queueCollapsed,setQueueCollapsed] = React.useState(false);
   const [lyricsScale,setLyricsScale]       = React.useState(1);
@@ -7301,6 +7305,7 @@ function App() {
       ? folderId
       : (folders.find(f => f.songs.some(s => s.id === song.id))?.id ?? null);
     setActiveFolderId(resolved);
+    if (view !== "song") setSongOrigin(view === "folder" ? "folder" : "search");
     setView("song");
     setSidebarCollapsed(true);
 
@@ -7393,6 +7398,7 @@ function App() {
           if (justDiscovered && modEntry.song) {
             cacheSong(modEntry.song);
             setActiveSong(modEntry.song);
+            setSongOrigin("folder");
             setView("song");
             setFollowingBroadcast(true);
           }
@@ -7427,6 +7433,7 @@ function App() {
           setFollowingBroadcast(true);
           cacheSong(payload.song);
           setActiveSong(payload.song);
+          setSongOrigin("folder");
           setView("song");
         }
       })
@@ -7561,6 +7568,13 @@ function App() {
 
   const leaveBroadcast = () => {
     setFollowingBroadcast(false);
+  };
+
+  // ← on a lyrics page: one step back — the folder list if that's where the
+  // song was opened from, otherwise the home/search page.
+  const backFromSong = () => {
+    if (activeFolderId && (songOrigin === "folder" || user?.isGuest)) { setView("folder"); setSidebarCollapsed(false); }
+    else setView("search");
   };
 
   // ─── Host: live show ──────────────────────────────────────────────
@@ -7723,7 +7737,7 @@ function App() {
         )}
         {view==="song"&&activeSong&&activeSong.type==="curated"&&(
           <CuratedSongView
-            song={activeSong} onBack={()=>setView("search")} folders={folders} onAddToFolder={addToFolder}
+            song={activeSong} onBack={backFromSong} folders={folders} onAddToFolder={addToFolder}
             activeFolder={activeFolder} folderSongs={folderSongs} onOpenSong={s=>openSong(s,activeFolderId)}
             onToggleCompleted={toggleSongCompleted}
             lyricsScale={lyricsScale} onLyricsScaleChange={setLyricsScale}
@@ -7735,7 +7749,7 @@ function App() {
         )}
         {view==="song"&&activeSong&&activeSong.type!=="curated"&&(
           <LiveSongView
-            song={activeSong} onBack={()=>{ user?.isGuest&&activeFolderId ? setView("folder") : setView("search"); }} folders={folders} onAddToFolder={addToFolder}
+            song={activeSong} onBack={backFromSong} folders={folders} onAddToFolder={addToFolder}
             activeFolder={activeFolder} folderSongs={folderSongs} vibeSong={vibeSong}
             onOpenSong={s=>openSong(s,activeFolderId)}
             onEditSong={(s, currentLyrics)=>openEditSong(activeFolderId, s, currentLyrics)}
