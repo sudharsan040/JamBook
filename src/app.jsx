@@ -5694,7 +5694,7 @@ function RequestSongPage({ token }) {
                           <button onClick={()=>handleRemove(s)} disabled={removingId===s.id}
                             title="Remove your request"
                             className="flex items-center justify-center w-7 h-7 rounded-lg border border-[#2e2e44] text-gray-500 hover:border-red-500/40 hover:text-red-400 transition-all disabled:opacity-50">
-                            🗑
+                            ✕
                           </button>
                         )}
                         <button onClick={()=>handleDislike(s)} disabled={dislikingId===s.id}
