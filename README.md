@@ -312,6 +312,36 @@ weren't found. Matches are remembered per folder so each song is searched only o
 The Spotify login is renewed automatically while you keep using the app; if it ever
 lapses, press **Sync Spotify** to log in again.
 
+### Optional: Live Show (crowd light show) pictures
+Open a folder you own → **✨ Show** tab. **Start show** swaps the lyrics on every phone
+in your broadcast for full-screen colors, waves, beats, text, countdowns and pictures
+(**Stop show** brings the lyrics back). Colors, waves, beats, text and countdowns need
+no setup. Pictures need a small storage bucket — run this once in the Supabase SQL editor:
+
+```sql
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('show-images', 'show-images', true, 307200, array['image/jpeg','image/png','image/webp'])
+on conflict (id) do update
+  set public = true, file_size_limit = 307200,
+      allowed_mime_types = array['image/jpeg','image/png','image/webp'];
+
+drop policy if exists "show images: owner upload" on storage.objects;
+drop policy if exists "show images: owner list"   on storage.objects;
+drop policy if exists "show images: owner delete" on storage.objects;
+
+create policy "show images: owner upload" on storage.objects for insert to authenticated
+  with check (bucket_id = 'show-images' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "show images: owner list" on storage.objects for select to authenticated
+  using (bucket_id = 'show-images' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy "show images: owner delete" on storage.objects for delete to authenticated
+  using (bucket_id = 'show-images' and (storage.foldername(name))[1] = auth.uid()::text);
+```
+
+Pictures are shrunk in the browser to about 150 KB before upload. Anyone can *view* them
+(that's how phones load them), but only a signed-in account can add or delete files, and
+only inside its own folder; files are capped at 300 KB and must be images. Use **Clear
+all** after a show to keep storage empty.
+
 ### Making changes
 Edit `src/app.jsx` and commit. The GitHub Action automatically:
 1. Installs esbuild + react + react-dom

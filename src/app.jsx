@@ -4515,11 +4515,13 @@ function SpinWheelModal({ songs: rawSongs, numbers: rawNumbers, onOpenSong, onCl
 
 function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCustom,onEditSong,
   onSpotify, spotifyBusy, spotifyNeedsSync, spotifyLive, onToggleSpotifyLive,
+  showPanel, showLive,
   canBroadcast, isBroadcasting, onStartBroadcast, onStopBroadcast,
   broadcastModerator, followingBroadcast, onLeaveBroadcast, viewerCount,
   showToast, onPersistRequestToken, onPersistRequestCaps, onRefresh}) {
   const [showRequestLink, setShowRequestLink] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [tab, setTab] = React.useState(showLive ? "show" : "songs");
   // View-only sort — never changes the stored order of the folder.
   const [sortBy, setSortBy] = React.useState("added");
   const shownSongs = React.useMemo(() => {
@@ -4635,7 +4637,20 @@ function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCusto
             </button>
           )}
         </div>
+        {showPanel && !audienceLocked && (
+          <div className="flex gap-1.5 mt-3">
+            {[["songs","🎵 Songs"],["show","✨ Show"]].map(([k,l])=>(
+              <button key={k} onClick={()=>setTab(k)}
+                className={`text-xs px-3 py-1.5 rounded-lg border transition-all ${tab===k ? "border-amber-500/60 bg-amber-500/10 text-amber-300" : "border-[#2e2e44] text-gray-500 hover:text-gray-300"}`}>
+                {l}{k==="show" && showLive && <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse align-middle"/>}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
+      {tab==="show" && showPanel && !audienceLocked ? (
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5">{showPanel}</div>
+      ) : (
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-2 sm:space-y-3">
         {songs.length===0 && !vibeSong && (
           <div className="text-center py-16 text-gray-500">
@@ -4706,6 +4721,7 @@ function FolderView({folder,songs,vibeSong,onOpenSong,onRemove,onBack,onAddCusto
           </div>
         ))}
       </div>
+      )}
       {showRequestLink && (
         <RequestLinkModal folder={folder} onClose={()=>setShowRequestLink(false)}
           showToast={showToast} onPersistRequestToken={onPersistRequestToken} onPersistRequestCaps={onPersistRequestCaps}/>
@@ -5683,6 +5699,468 @@ function RequestSongPage({ token }) {
   );
 }
 
+// ─── Live Show — a crowd light show on the existing broadcast channel ─────
+// The host opens the ✨ Show tab in a folder and presses Start; every phone
+// following the broadcast swaps the lyrics for a full-screen color/picture
+// screen, and Stop returns them to the lyrics. Cues are tiny messages that
+// carry a start time (host clock) and the phones run the effect themselves —
+// waves, beats and countdowns cost one message each, not one per frame.
+const SHOW_LEAD_MS = 700;            // a cue fires this long after it is sent, so slow phones receive it first
+const SHOW_BUCKET = "show-images";   // Supabase Storage bucket (see README for the SQL)
+const SHOW_MAX_IMAGES = 12;
+const SHOW_PALETTE = ["#ff2d2d", "#ff8a00", "#ffd400", "#22c55e", "#00e5ff", "#2563ff", "#a855f7", "#ff3ea5", "#ffffff", "#ffd9a0"];
+const SHOW_BEAT_PALETTES = [
+  { name: "Fire",     colors: ["#ff2d2d", "#ff8a00", "#ffd400"] },
+  { name: "Ocean",    colors: ["#2563ff", "#00e5ff", "#ffffff"] },
+  { name: "Party",    colors: ["#ff3ea5", "#a855f7", "#00e5ff"] },
+  { name: "Gold",     colors: ["#ffd9a0", "#ffd400"] },
+  { name: "Red/Blue", colors: ["#ff2d2d", "#2563ff"] },
+];
+// Directions are as the audience sees them, facing the stage.
+const SHOW_DIRS = [
+  ["ltr", "Left → Right"], ["rtl", "Right → Left"], ["ftb", "Front → Back"], ["btf", "Back → Front"],
+  ["out", "Center out"], ["in", "Edges in"], ["rand", "Random"],
+];
+const SHOW_ROWS = ["Front", "Middle", "Back"];
+const SHOW_COLS = ["Left", "Center", "Right"];
+const SHOW_ZERO_SKEW = { current: 0 };
+
+function showHash01(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return ((h >>> 0) % 100000) / 100000;
+}
+function showDeviceId() {
+  let id = LS.get("jb_dev_id", null);
+  if (!id) { id = Math.random().toString(36).slice(2) + Date.now().toString(36); LS.set("jb_dev_id", id); }
+  return id;
+}
+// Seat "r<row>c<col>" (row 0 = front, col 0 = left) → a spot in the room,
+// jittered per device so a 3×3 grid still gives a smooth sweep.
+function showSeatPos(seat) {
+  const dev = showDeviceId();
+  const jx = showHash01(dev + "x"), jy = showHash01(dev + "y"), jr = showHash01(dev + "r");
+  const m = /^r(\d)c(\d)$/.exec(seat || "");
+  if (!m) return { x: jx, y: jy, r: jr };
+  return { x: (Number(m[2]) + jx) / 3, y: (Number(m[1]) + jy) / 3, r: jr };
+}
+function showWavePos(dir, pos) {
+  const d = Math.min(1, Math.hypot(pos.x - 0.5, pos.y - 0.5) / 0.7071);
+  switch (dir) {
+    case "ltr": return pos.x;
+    case "rtl": return 1 - pos.x;
+    case "ftb": return pos.y;
+    case "btf": return 1 - pos.y;
+    case "out": return d;
+    case "in":  return 1 - d;
+    default:    return pos.r;
+  }
+}
+const showRgb = (hex) => {
+  const s = String(hex || "#000000").replace("#", "");
+  return [0, 2, 4].map(i => parseInt(s.slice(i, i + 2), 16) || 0);
+};
+const showMix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
+
+// What a phone at `pos` should be showing at host-time `now` for this cue.
+function showVisual(cue, prev, now, pos) {
+  const dt = now - cue.at;
+  if (dt < 0) return prev;
+  const prevBg = prev.bg || [0, 0, 0];
+  switch (cue.kind) {
+    case "color": {
+      const f = cue.fade > 0 ? Math.min(1, dt / cue.fade) : 1;
+      return { bg: showMix(prevBg, showRgb(cue.color), f) };
+    }
+    case "wave": {
+      const d = dt - showWavePos(cue.dir, pos) * cue.sweep;
+      if (d < 0) return prev;
+      if (d < cue.hold) return { bg: showMix(prevBg, showRgb(cue.color), Math.min(1, d / 120)) };
+      return { bg: showMix(showRgb(cue.color), showRgb(cue.bg), Math.min(1, (d - cue.hold) / 300)) };
+    }
+    case "beat": {
+      const per = 60000 / Math.max(30, cue.bpm || 120);
+      const k = Math.floor(dt / per), ph = (dt % per) / per;
+      const col = showRgb(cue.colors[k % cue.colors.length]);
+      return { bg: cue.pulse ? showMix([0, 0, 0], col, 1 - 0.8 * Math.pow(ph, 0.6)) : col };
+    }
+    case "image":
+      return { bg: showRgb(cue.bg), img: cue.url, fit: cue.fit };
+    case "text":
+      return { bg: showRgb(cue.bg), text: cue.text, tc: cue.color };
+    case "countdown": {
+      const left = cue.secs * 1000 - dt;
+      if (left > 0) return { bg: showRgb(cue.bg), text: String(Math.ceil(left / 1000)), tc: cue.color, big: true };
+      return { bg: showRgb(cue.endBg || cue.bg), text: cue.endText || "", tc: cue.color };
+    }
+    default:
+      return prev;
+  }
+}
+
+// Draws the current cue. Updates the DOM straight from requestAnimationFrame
+// instead of React state, so 60fps beats don't re-render anything.
+function ShowScreen({ cue, seat, skewRef, className }) {
+  const rootRef = React.useRef(null), imgRef = React.useRef(null), textRef = React.useRef(null);
+  const st = React.useRef({ cue: null, prev: { bg: [0, 0, 0] }, last: { bg: [0, 0, 0] } });
+  const pos = React.useMemo(() => showSeatPos(seat), [seat]);
+  const posRef = React.useRef(pos);
+  posRef.current = pos;
+  React.useEffect(() => {
+    const s = st.current;
+    if (!cue || (s.cue && s.cue.sid === cue.sid && s.cue.n === cue.n)) return;
+    s.prev = s.last;
+    s.cue = cue;
+  }, [cue]);
+  React.useEffect(() => {
+    let raf;
+    const draw = () => {
+      const s = st.current, root = rootRef.current;
+      if (root) {
+        const now = Date.now() - ((skewRef && skewRef.current) || 0);
+        const v = s.cue ? showVisual(s.cue, s.prev, now, posRef.current) : s.prev;
+        s.last = v;
+        const [r, g, b] = v.bg;
+        root.style.background = `rgb(${r | 0},${g | 0},${b | 0})`;
+        const im = imgRef.current;
+        if (im) {
+          if (v.img) {
+            if (im.dataset.src !== v.img) { im.dataset.src = v.img; im.src = v.img; }
+            im.style.display = "block";
+            im.style.objectFit = v.fit || "cover";
+          } else im.style.display = "none";
+        }
+        const tx = textRef.current;
+        if (tx) {
+          if (v.text) {
+            if (tx.textContent !== v.text) tx.textContent = v.text;
+            const w = root.clientWidth || 300, n = v.text.length;
+            const k = v.big ? 0.5 : n <= 8 ? 0.16 : n <= 20 ? 0.11 : 0.075;
+            tx.style.fontSize = Math.max(12, w * k) + "px";
+            tx.style.color = v.tc || "#fff";
+            tx.style.display = "flex";
+          } else tx.style.display = "none";
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  return (
+    <div ref={rootRef} className={className} style={{ background: "#000", position: "relative", overflow: "hidden" }}>
+      <img ref={imgRef} alt="" draggable="false" style={{ display: "none", position: "absolute", inset: 0, width: "100%", height: "100%" }}/>
+      <div ref={textRef} style={{ display: "none", position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", textAlign: "center", padding: "0 6%", fontWeight: 800, lineHeight: 1.05, textShadow: "0 2px 18px rgba(0,0,0,.35)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}/>
+    </div>
+  );
+}
+
+const showImageKeep = [];
+function showPreloadImages(urls) {
+  (urls || []).slice(0, SHOW_MAX_IMAGES).forEach(u => {
+    try { const im = new Image(); im.src = u; showImageKeep.push(im); } catch {}
+  });
+}
+
+// What an audience phone sees while a show is on: a "tap where you're
+// sitting" prompt first (the tap is also what lets the browser keep the
+// screen awake and go full-screen), then the show itself.
+function ShowAudience({ show, skewRef, onLeave }) {
+  const [joined, setJoined] = React.useState(false);
+  const [seat, setSeat] = React.useState(() => LS.get("jb_show_seat", null));
+  const lockRef = React.useRef(null);
+  const requestLock = async () => {
+    try { if (navigator.wakeLock) lockRef.current = await navigator.wakeLock.request("screen"); } catch {}
+  };
+  const join = (s) => {
+    if (s) LS.set("jb_show_seat", s);
+    setSeat(s);
+    setJoined(true);
+    requestLock();
+    try {
+      const el = document.documentElement, fn = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (fn) Promise.resolve(fn.call(el)).catch(() => {});
+    } catch {}
+  };
+  React.useEffect(() => {
+    const onVis = () => { if (document.visibilityState === "visible" && joined) requestLock(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [joined]);
+  React.useEffect(() => () => {
+    try { lockRef.current && lockRef.current.release && lockRef.current.release(); } catch {}
+    try { if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen(); } catch {}
+  }, []);
+
+  if (!joined) {
+    return (
+      <div className="fixed inset-0 z-[300] flex flex-col items-center justify-center px-6 text-center" style={{ background: "rgba(10,10,18,.97)" }}>
+        <div className="text-4xl mb-2">✨</div>
+        <h2 className="text-xl font-bold text-white">The show is starting</h2>
+        <p className="text-sm text-gray-400 mt-1 mb-5">Tap where you're sitting to join — your screen will light up with everyone else's.</p>
+        <div className="text-[11px] tracking-[0.25em] text-amber-400 mb-2">🎤 STAGE</div>
+        <div className="grid grid-cols-3 gap-2 w-64">
+          {SHOW_ROWS.map((rn, ri) => SHOW_COLS.map((cn, ci) => {
+            const id = `r${ri}c${ci}`;
+            return (
+              <button key={id} onClick={() => join(id)}
+                className={`h-16 rounded-xl border text-[11px] leading-tight transition-all ${seat === id ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-[#2e2e44] bg-[#1a1a2e] text-gray-300 active:bg-amber-500/20"}`}>
+                {rn}<br/>{cn}
+              </button>
+            );
+          }))}
+        </div>
+        <button onClick={() => join(null)} className="mt-5 text-xs text-gray-400 underline">Not sure — just join</button>
+        <button onClick={onLeave} className="mt-3 text-xs text-gray-600">No thanks</button>
+      </div>
+    );
+  }
+  return (
+    <div className="fixed inset-0 z-[300] bg-black">
+      <ShowScreen cue={show.cue} seat={seat} skewRef={skewRef} className="absolute inset-0"/>
+      {!show.cue && (
+        <div className="absolute inset-0 flex items-center justify-center text-white/50 text-sm pointer-events-none">✨ Waiting for the first cue…</div>
+      )}
+      <button onClick={onLeave} className="absolute top-3 left-3 text-white/30 hover:text-white/80 text-xs px-2 py-1 rounded-lg border border-white/20">✕ Leave</button>
+    </div>
+  );
+}
+
+// Shrinks a picture in the browser to ≤1080px and ~150 KB so phones can
+// preload a whole set quickly (and Supabase egress stays tiny).
+async function showCompressImage(file) {
+  const bmp = await (window.createImageBitmap
+    ? createImageBitmap(file)
+    : new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(file); }));
+  const w0 = bmp.width, h0 = bmp.height;
+  let scale = Math.min(1, 1080 / Math.max(w0, h0)), q = 0.82, blob = null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w0 * scale));
+    c.height = Math.max(1, Math.round(h0 * scale));
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    blob = await new Promise(r => c.toBlob(r, "image/jpeg", q));
+    if (blob && blob.size <= 150 * 1024) break;
+    if (q > 0.5) q -= 0.1; else scale *= 0.85;
+  }
+  if (bmp.close) bmp.close();
+  if (!blob || blob.size > 290 * 1024) throw new Error("couldn't shrink this picture enough");
+  return blob;
+}
+
+// The host's control pad (the ✨ Show tab inside a folder).
+function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload, showToast }) {
+  const on = !!(show && show.on);
+  const [fade, setFade] = React.useState(500);
+  const [color, setColor] = React.useState("#ff2d2d");
+  const [dir, setDir] = React.useState("ltr");
+  const [waveColor, setWaveColor] = React.useState("#00e5ff");
+  const [waveBg, setWaveBg] = React.useState("#000000");
+  const [sweep, setSweep] = React.useState(3000);
+  const [bpm, setBpm] = React.useState(120);
+  const [palIdx, setPalIdx] = React.useState(0);
+  const [pulse, setPulse] = React.useState(true);
+  const [textVal, setTextVal] = React.useState("");
+  const [textColor, setTextColor] = React.useState("#ffffff");
+  const [textBg, setTextBg] = React.useState("#000000");
+  const [secs, setSecs] = React.useState(10);
+  const [endText, setEndText] = React.useState("GO! 🎉");
+  const [fit, setFit] = React.useState("cover");
+  const [imgs, setImgs] = React.useState([]);
+  const [imgBusy, setImgBusy] = React.useState(false);
+  const [imgErr, setImgErr] = React.useState(null);
+  const taps = React.useRef([]);
+  const fileRef = React.useRef(null);
+
+  const send = (cue) => { if (!on) { showToast("Start the show first"); return; } onCue(cue); };
+
+  const refreshImages = async () => {
+    if (!sb || !user?.id) return;
+    try {
+      const { data, error } = await sb.storage.from(SHOW_BUCKET).list(user.id, { limit: 60, sortBy: { column: "created_at", order: "desc" } });
+      if (error) throw error;
+      setImgs((data || []).filter(f => f.name && !f.name.startsWith(".")).map(f => {
+        const path = `${user.id}/${f.name}`;
+        return { path, url: sb.storage.from(SHOW_BUCKET).getPublicUrl(path).data.publicUrl };
+      }));
+      setImgErr(null);
+    } catch (e) {
+      setImgErr(/not found|bucket/i.test(e?.message || "")
+        ? "Picture storage isn't set up yet — run the show-images SQL from the README."
+        : (e?.message || "Couldn't load pictures"));
+    }
+  };
+  React.useEffect(() => { refreshImages(); }, []);
+
+  const addFiles = async (files) => {
+    if (!files || !files.length) return;
+    setImgBusy(true);
+    try {
+      for (const f of Array.from(files)) {
+        const blob = await showCompressImage(f);
+        const path = `${user.id}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
+        const { error } = await sb.storage.from(SHOW_BUCKET).upload(path, blob, { contentType: "image/jpeg", cacheControl: "86400" });
+        if (error) throw error;
+      }
+      await refreshImages();
+      showToast("Pictures added");
+    } catch (e) {
+      showToast(`Upload failed: ${e?.message || "try again"}`, 4000);
+      if (/not found|bucket|policy|row-level/i.test(e?.message || "")) setImgErr("Picture storage isn't set up yet — run the show-images SQL from the README.");
+    } finally {
+      setImgBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+  const removeImg = async (path) => {
+    try { await sb.storage.from(SHOW_BUCKET).remove([path]); await refreshImages(); } catch (e) { showToast("Couldn't delete that picture"); }
+  };
+  const clearImgs = async () => {
+    if (!imgs.length || !window.confirm(`Delete all ${imgs.length} pictures?`)) return;
+    try { await sb.storage.from(SHOW_BUCKET).remove(imgs.map(i => i.path)); await refreshImages(); } catch { showToast("Couldn't delete the pictures"); }
+  };
+
+  const tapTempo = () => {
+    const now = Date.now(), t = taps.current;
+    if (t.length && now - t[t.length - 1] > 2000) t.length = 0;
+    t.push(now);
+    if (t.length > 6) t.shift();
+    if (t.length >= 2) {
+      const avg = (t[t.length - 1] - t[0]) / (t.length - 1);
+      setBpm(Math.max(40, Math.min(220, Math.round(60000 / avg))));
+    }
+  };
+
+  const card = "rounded-xl border border-[#2e2e44] bg-[#15152280] p-3 sm:p-4";
+  const head = "text-xs font-semibold text-gray-300 mb-2";
+  const chip = (active) => `text-xs px-2.5 py-1.5 rounded-lg border transition-all ${active ? "border-amber-500/60 bg-amber-500/10 text-amber-300" : "border-[#2e2e44] text-gray-400 hover:text-gray-200"}`;
+  const btn = "text-xs px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-400 hover:bg-amber-600/10 transition-all disabled:opacity-40";
+
+  return (
+    <div className="space-y-3 max-w-3xl mx-auto">
+      <div className={`${card} flex items-center gap-3`}>
+        <ShowScreen cue={on ? show.cue : null} seat="r1c1" skewRef={SHOW_ZERO_SKEW} className="w-16 h-28 rounded-lg border border-[#2e2e44] flex-shrink-0"/>
+        <div className="flex-1 min-w-0">
+          <div className="text-sm font-semibold text-white">{on ? "🔴 Show is LIVE" : "Show is off"}</div>
+          <p className="text-xs text-gray-500 mt-0.5">
+            {on
+              ? `${viewerCount > 0 ? `${viewerCount} connected · ` : ""}Everyone's screen is following your pad. Stop to send them back to the lyrics.`
+              : "Start the show and every phone in the broadcast swaps the lyrics for your colors. Stop brings the lyrics back."}
+          </p>
+        </div>
+        {on
+          ? <button onClick={onStop} className="text-xs px-3 py-2 rounded-lg bg-red-600/20 border border-red-500 text-red-300 hover:bg-red-600/30 transition-all flex-shrink-0">⏹ Stop show</button>
+          : <button onClick={() => onStart(imgs.map(i => i.url))} className="text-xs px-3 py-2 rounded-lg bg-amber-600/20 border border-amber-500 text-amber-300 hover:bg-amber-600/30 transition-all flex-shrink-0">▶ Start show</button>}
+      </div>
+
+      <div className={card}>
+        <div className={head}>🎨 Colors <span className="text-gray-500 font-normal">— tap one, every screen changes</span></div>
+        <div className="flex flex-wrap items-center gap-2">
+          {SHOW_PALETTE.map(c => (
+            <button key={c} onClick={() => { setColor(c); send({ kind: "color", color: c, fade }); }}
+              style={{ background: c }} className="w-9 h-9 rounded-full border-2 border-white/20 hover:border-white transition-all" title={c}/>
+          ))}
+          <button onClick={() => send({ kind: "color", color: "#000000", fade })} className="w-9 h-9 rounded-full border-2 border-white/30 bg-black text-[10px] text-gray-400" title="Blackout">off</button>
+          <input type="color" value={color} onChange={e => setColor(e.target.value)} className="w-9 h-9 rounded-lg bg-transparent border border-[#2e2e44] cursor-pointer" title="Pick any color"/>
+          <button onClick={() => send({ kind: "color", color, fade })} className={btn}>Send</button>
+        </div>
+        <div className="flex items-center gap-1.5 mt-3 text-xs text-gray-500">
+          Fade
+          {[[0, "Instant"], [500, "0.5s"], [1000, "1s"], [2000, "2s"]].map(([v, l]) => (
+            <button key={v} onClick={() => setFade(v)} className={chip(fade === v)}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className={card}>
+        <div className={head}>🌊 Wave <span className="text-gray-500 font-normal">— sweeps across the crowd (as they see it, facing the stage)</span></div>
+        <div className="flex flex-wrap gap-1.5">
+          {SHOW_DIRS.map(([k, l]) => <button key={k} onClick={() => setDir(k)} className={chip(dir === k)}>{l}</button>)}
+        </div>
+        <div className="flex flex-wrap items-center gap-3 mt-3 text-xs text-gray-500">
+          <label className="flex items-center gap-1.5">Wave <input type="color" value={waveColor} onChange={e => setWaveColor(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]"/></label>
+          <label className="flex items-center gap-1.5">Then <input type="color" value={waveBg} onChange={e => setWaveBg(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]"/></label>
+          <span className="flex items-center gap-1.5">Speed
+            {[[1500, "Fast"], [3000, "Medium"], [6000, "Slow"]].map(([v, l]) => <button key={v} onClick={() => setSweep(v)} className={chip(sweep === v)}>{l}</button>)}
+          </span>
+          <button onClick={() => send({ kind: "wave", dir, color: waveColor, bg: waveBg, sweep, hold: Math.max(700, sweep / 3) })} className={btn}>🌊 Send wave</button>
+        </div>
+      </div>
+
+      <div className={card}>
+        <div className={head}>🥁 Beat <span className="text-gray-500 font-normal">— colors follow the tempo</span></div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+          <input type="number" min="40" max="220" value={bpm} onChange={e => setBpm(Math.max(40, Math.min(220, Number(e.target.value) || 120)))}
+            className="w-16 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> BPM
+          <button onClick={tapTempo} className={btn}>👆 Tap tempo</button>
+          <button onClick={() => setPulse(p => !p)} className={chip(pulse)}>{pulse ? "Pulse" : "Hard cut"}</button>
+        </div>
+        <div className="flex flex-wrap gap-1.5 mt-2">
+          {SHOW_BEAT_PALETTES.map((p, i) => (
+            <button key={p.name} onClick={() => setPalIdx(i)} className={`${chip(palIdx === i)} flex items-center gap-1.5`}>
+              {p.colors.map(c => <span key={c} style={{ background: c }} className="inline-block w-2.5 h-2.5 rounded-full"/>)}{p.name}
+            </button>
+          ))}
+        </div>
+        <button onClick={() => send({ kind: "beat", bpm, colors: SHOW_BEAT_PALETTES[palIdx].colors, pulse })} className={`${btn} mt-3`}>▶ Start beat</button>
+        <span className="text-[11px] text-gray-600 ml-2">any other button replaces it</span>
+      </div>
+
+      <div className={card}>
+        <div className={head}>💬 Text &amp; countdown</div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+          <input value={textVal} onChange={e => setTextVal(e.target.value)} placeholder="Message for every screen…" maxLength={60}
+            className="flex-1 min-w-[10rem] bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
+          <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]" title="Text color"/>
+          <input type="color" value={textBg} onChange={e => setTextBg(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]" title="Background"/>
+          <button disabled={!textVal.trim()} onClick={() => send({ kind: "text", text: textVal.trim(), color: textColor, bg: textBg })} className={btn}>Show text</button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+          Countdown from
+          <input type="number" min="1" max="60" value={secs} onChange={e => setSecs(Math.max(1, Math.min(60, Number(e.target.value) || 10)))}
+            className="w-14 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> s, then
+          <input value={endText} onChange={e => setEndText(e.target.value)} maxLength={20}
+            className="w-28 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
+          <button onClick={() => send({ kind: "countdown", secs, endText, color: textColor, bg: textBg, endBg: "#000000" })} className={btn}>⏱ Start countdown</button>
+        </div>
+      </div>
+
+      <div className={card}>
+        <div className={head}>🖼 Pictures <span className="text-gray-500 font-normal">— shrunk to ~150 KB each; preload them so the show never waits</span></div>
+        {imgErr && <p className="text-xs text-amber-400 mb-2">{imgErr}</p>}
+        <div className="flex flex-wrap items-center gap-2 mb-3">
+          <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={e => addFiles(e.target.files)}/>
+          <button disabled={imgBusy || !!imgErr} onClick={() => fileRef.current && fileRef.current.click()} className={btn}>{imgBusy ? "Shrinking & uploading…" : "＋ Add pictures"}</button>
+          <button disabled={!imgs.length} onClick={() => onPreload(imgs.map(i => i.url))} className={btn}>⬇ Preload to all phones</button>
+          <button disabled={!imgs.length} onClick={clearImgs} className="text-xs px-3 py-1.5 rounded-lg border border-[#2e2e44] text-gray-500 hover:text-red-400 hover:border-red-500/40 transition-all disabled:opacity-40">Clear all</button>
+          <span className="flex items-center gap-1.5 text-xs text-gray-500 ml-auto">
+            <button onClick={() => setFit("cover")} className={chip(fit === "cover")}>Fill</button>
+            <button onClick={() => setFit("contain")} className={chip(fit === "contain")}>Fit</button>
+          </span>
+        </div>
+        {imgs.length === 0
+          ? <p className="text-xs text-gray-600">No pictures yet.</p>
+          : (
+            <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+              {imgs.map(i => (
+                <div key={i.path} className="relative group">
+                  <button onClick={() => send({ kind: "image", url: i.url, fit, bg: "#000000" })} title="Show this picture"
+                    className="block w-full aspect-[9/16] rounded-lg overflow-hidden border border-[#2e2e44] hover:border-amber-400 transition-all">
+                    <img src={i.url} alt="" loading="lazy" className="w-full h-full object-cover"/>
+                  </button>
+                  <button onClick={() => removeImg(i.path)} title="Delete" className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-gray-300 text-[10px] hover:text-red-400">✕</button>
+                </div>
+              ))}
+            </div>
+          )}
+        <p className="text-[11px] text-gray-600 mt-2">Phones that join late fetch the pictures when the show starts. Preload ahead of time to be safe.</p>
+      </div>
+    </div>
+  );
+}
+
 // ─── App Root ─────────────────────────────────────────────────────────
 function App() {
   // ─── ALL HOOKS MUST BE DECLARED HERE, BEFORE ANY CONDITIONAL RETURNS ───
@@ -5745,6 +6223,20 @@ function App() {
   const [subscribedRoom, setSubscribedRoom] = React.useState(null);
   const [lyricsRefreshTick, setLyricsRefreshTick] = React.useState(0);
   const broadcastChannelRef = React.useRef(null);
+
+  // ─── Live Show state ──────────────────────────────────────────────
+  // audShow: what the host's show looks like from an audience phone
+  //   ({ on, sid, n, cue, images, startedAt }); hostShow: the same thing as
+  //   the host sees it. Both ride the broadcast channel (see ShowPanel).
+  const [audShow, setAudShow] = React.useState({ on: false });
+  const [showLeft, setShowLeft] = React.useState(false);   // this phone tapped "Leave"
+  const [hostShow, setHostShow] = React.useState(null);
+  const audShowRef = React.useRef({ on: false });
+  const hostShowRef = React.useRef(null);
+  const skewRef = React.useRef(null);          // host-clock skew, measured from live cues (null = unknown → 0)
+  const endedSidsRef = React.useRef(new Set()); // shows that were stopped — presence must not revive them
+  const showPresenceTimerRef = React.useRef(null);
+  const activeSongRef = React.useRef(null);
 
   // Restore session on first load
   React.useEffect(() => {
@@ -6661,6 +7153,7 @@ function App() {
       // can catch up to whatever song is currently live.
       broadcastChannelRef.current.track({
         username: user?.username || "viewer", broadcasting: true, name: user?.username, song,
+        show: hostShowRef.current?.on ? hostShowRef.current : undefined,
       });
     }
   };
@@ -6694,6 +7187,19 @@ function App() {
       config: { broadcast: { self: false }, presence: { key: user?.id || "anon" } },
     });
     broadcastChannelRef.current = channel;
+    // Accept a show state from a live event or from the host's presence
+    // payload (catch-up). Older cues (lower n) and stopped shows are ignored.
+    const applyShow = (inc) => {
+      setAudShow(prev => {
+        if (!inc || !inc.on) return prev.on ? { on: false } : prev;
+        if (endedSidsRef.current.has(inc.sid)) return prev;
+        if (prev.on && prev.sid === inc.sid) {
+          if ((inc.n || 0) <= (prev.n || 0)) return prev;
+          return { ...prev, n: inc.n, cue: inc.cue, images: inc.images || prev.images };
+        }
+        return { on: true, sid: inc.sid, n: inc.n || 0, cue: inc.cue || null, images: inc.images || [], startedAt: Date.now() };
+      });
+    };
     channel
       .on("presence", { event: "sync" }, () => {
         const state = channel.presenceState();
@@ -6711,6 +7217,10 @@ function App() {
           const justDiscovered = !broadcastModeratorRef.current;
           setBroadcastModerator({ name: modEntry.name || "Someone" });
           if (modEntry.song) setLiveBroadcastSong(modEntry.song); // keep fresh on every sync
+          // A live show is part of the host's presence too, so someone joining
+          // or reconnecting mid-show lands on the current cue.
+          if (modEntry.show && modEntry.show.on) applyShow(modEntry.show);
+          else if (audShowRef.current.on && Date.now() - (audShowRef.current.startedAt || 0) > 5000) setAudShow({ on: false });
           if (justDiscovered && modEntry.song) {
             cacheSong(modEntry.song);
             setActiveSong(modEntry.song);
@@ -6721,12 +7231,14 @@ function App() {
           setBroadcastModerator(null);
           setLiveBroadcastSong(null);
           setFollowingBroadcast(false);
+          setAudShow({ on: false });
         }
       })
       .on("broadcast", { event: "moderator_start" }, ({ payload }) => {
         setBroadcastModerator(payload || { name: "Someone" });
       })
       .on("broadcast", { event: "moderator_stop" }, () => {
+        setAudShow({ on: false });
         setBroadcastModerator(null);
         setLiveBroadcastSong(null);
         setFollowingBroadcast(false);
@@ -6771,6 +7283,30 @@ function App() {
           if (existing) setCachedLyrics(songId, { ...existing, lyrics: patch.customLyrics || existing.lyrics, googleRoman: null });
         } catch {}
       })
+      .on("broadcast", { event: "show_start" }, ({ payload }) => {
+        if (isBroadcastingRef.current || !payload?.sid) return;
+        skewRef.current = null;
+        applyShow({ on: true, sid: payload.sid, n: 0, cue: null, images: payload.images || [] });
+      })
+      .on("broadcast", { event: "show_cue" }, ({ payload }) => {
+        const c = payload?.cue;
+        if (isBroadcastingRef.current || !c) return;
+        // Smallest (receive − send) seen so far ≈ clock difference + the
+        // quickest network trip, which is the same for every phone — so cues
+        // line up across the crowd even if device clocks are a bit off.
+        const sample = Date.now() - c.t;
+        skewRef.current = skewRef.current == null ? sample : Math.min(skewRef.current, sample);
+        applyShow({ on: true, sid: c.sid, n: c.n, cue: c, images: payload.images });
+      })
+      .on("broadcast", { event: "show_stop" }, ({ payload }) => {
+        if (isBroadcastingRef.current) return;
+        const sid = payload?.sid || audShowRef.current.sid;
+        if (sid) endedSidsRef.current.add(sid);
+        setAudShow({ on: false });
+      })
+      .on("broadcast", { event: "show_preload" }, ({ payload }) => {
+        if (!isBroadcastingRef.current) showPreloadImages(payload?.images);
+      })
       .on("broadcast", { event: "thank_you" }, () => {
         // Host sent a thank-you to everyone in the room — show it here too.
         setShowThankYou(true);
@@ -6788,6 +7324,10 @@ function App() {
     return () => {
       try { sb.removeChannel(channel); } catch {}
       broadcastChannelRef.current = null;
+      clearTimeout(showPresenceTimerRef.current);
+      hostShowRef.current = null;
+      setHostShow(null);
+      setAudShow({ on: false });
       setBroadcastModerator(null);
       setLiveBroadcastSong(null);
       setFollowingBroadcast(false);
@@ -6799,6 +7339,15 @@ function App() {
   // Ref-mirror of isBroadcasting so the channel callback closures see latest
   const isBroadcastingRef = React.useRef(false);
   React.useEffect(() => { isBroadcastingRef.current = isBroadcasting; }, [isBroadcasting]);
+  React.useEffect(() => { audShowRef.current = audShow; }, [audShow]);
+  React.useEffect(() => { activeSongRef.current = activeSong; }, [activeSong]);
+  // A new show (new sid) resets "Leave", and its pictures start downloading
+  // right away so the first picture cue never waits.
+  React.useEffect(() => {
+    if (!audShow.on) return;
+    setShowLeft(false);
+    showPreloadImages(audShow.images);
+  }, [audShow.sid]);
 
   // Ref-mirror of broadcastModerator so the presence-sync closure (set up once
   // per channel subscribe) can tell "just discovered a live broadcast" apart
@@ -6824,12 +7373,14 @@ function App() {
     const channel = broadcastChannelRef.current;
     if (channel) {
       channel.send({ type: "broadcast", event: "moderator_start", payload: { name: user.username } });
-      channel.track({ username: user?.username || "viewer", broadcasting: true, name: user.username, song: activeSong || undefined });
+      channel.track({ username: user?.username || "viewer", broadcasting: true, name: user.username, song: activeSong || undefined, show: hostShowRef.current?.on ? hostShowRef.current : undefined });
     }
     showToast("Broadcasting started · your song picks will sync");
   };
 
   const stopBroadcast = async () => {
+    hostShowRef.current = null;
+    setHostShow(null);
     setIsBroadcasting(false);
     const channel = broadcastChannelRef.current;
     if (channel) {
@@ -6841,6 +7392,66 @@ function App() {
 
   const leaveBroadcast = () => {
     setFollowingBroadcast(false);
+  };
+
+  // ─── Host: live show ──────────────────────────────────────────────
+  // The show state also lives in the host's presence payload so late joiners
+  // catch up; updates to it are debounced (every cue already goes out as a
+  // broadcast message — presence only needs to settle on the latest one).
+  const hostTrackNow = () => {
+    const ch = broadcastChannelRef.current;
+    if (!ch || !isBroadcastingRef.current) return;
+    ch.track({
+      username: user?.username || "viewer", broadcasting: true, name: user?.username,
+      song: activeSongRef.current || undefined,
+      show: hostShowRef.current?.on ? hostShowRef.current : undefined,
+    });
+  };
+  const hostTrackSoon = () => {
+    clearTimeout(showPresenceTimerRef.current);
+    showPresenceTimerRef.current = setTimeout(hostTrackNow, 1500);
+  };
+  const commitHostShow = (next) => { hostShowRef.current = next; setHostShow(next); };
+
+  const startShow = async (images) => {
+    if (!canBroadcast) return;
+    if (!isBroadcastingRef.current) await startBroadcast();
+    const ch = broadcastChannelRef.current;
+    if (!ch) { showToast("Couldn't reach the room — try again"); return; }
+    const sid = Math.random().toString(36).slice(2, 10);
+    const list = (images || []).slice(0, SHOW_MAX_IMAGES);
+    commitHostShow({ on: true, sid, n: 0, cue: null, images: list });
+    ch.send({ type: "broadcast", event: "show_start", payload: { sid, images: list } });
+    hostTrackSoon();
+    showToast("Show started — everyone's screens switch over");
+  };
+
+  const stopShow = () => {
+    const cur = hostShowRef.current;
+    if (!cur?.on) return;
+    clearTimeout(showPresenceTimerRef.current);
+    broadcastChannelRef.current?.send({ type: "broadcast", event: "show_stop", payload: { sid: cur.sid } });
+    commitHostShow(null);
+    hostTrackNow();
+    showToast("Show stopped — back to the lyrics");
+  };
+
+  const sendShowCue = (cue) => {
+    const cur = hostShowRef.current;
+    if (!cur?.on) return;
+    const t = Date.now();
+    const full = { ...cue, sid: cur.sid, n: (cur.n || 0) + 1, t, at: t + SHOW_LEAD_MS };
+    commitHostShow({ ...cur, n: full.n, cue: full });
+    broadcastChannelRef.current?.send({ type: "broadcast", event: "show_cue", payload: { cue: full } });
+    hostTrackSoon();
+  };
+
+  const hostPreloadShow = (urls) => {
+    const list = (urls || []).slice(0, SHOW_MAX_IMAGES);
+    const cur = hostShowRef.current;
+    if (cur?.on) { commitHostShow({ ...cur, images: list }); hostTrackSoon(); }
+    broadcastChannelRef.current?.send({ type: "broadcast", event: "show_preload", payload: { images: list } });
+    showToast(`Sending ${list.length} picture${list.length === 1 ? "" : "s"} to everyone's phones`);
   };
 
   // Host taps 🙏 — sends a thank-you to everyone currently in the room
@@ -6984,6 +7595,10 @@ function App() {
         {view==="folder"&&activeFolder&&(
           <FolderView
             folder={activeFolder} songs={folderSongs} vibeSong={vibeSong}
+            showLive={!!hostShow?.on}
+            showPanel={(canBroadcast && HAS_SUPABASE)
+              ? <ShowPanel user={user} show={hostShow} viewerCount={viewerCount} onStart={startShow} onStop={stopShow} onCue={sendShowCue} onPreload={hostPreloadShow} showToast={showToast}/>
+              : null}
             onSpotify={(SPOTIFY_USER_CLIENT_ID && HAS_SUPABASE) ? ()=>runSpotifySync(activeFolder) : undefined}
             spotifyBusy={spotifyBusyId === activeFolder.id}
             spotifyNeedsSync={spotifyNeedsSync(activeFolder)}
@@ -7060,6 +7675,15 @@ function App() {
         <SettingsModal onClose={()=>setShowSettings(false)} showToast={showToast}/>
       )}
       {showThankYou && <ThankYouOverlay onClose={closeThankYou} canClose={canBroadcast}/>}
+      {audShow.on && !isBroadcasting && broadcastModerator && !showLeft && (
+        <ShowAudience key={audShow.sid} show={audShow} skewRef={skewRef} onLeave={()=>setShowLeft(true)}/>
+      )}
+      {isBroadcasting && hostShow?.on && view !== "folder" && (
+        <button onClick={stopShow}
+          className="fixed bottom-4 right-4 z-[200] text-xs px-3 py-2 rounded-full bg-red-600/90 border border-red-400 text-white shadow-lg animate-pulse">
+          ✨ Show live · ⏹ Stop
+        </button>
+      )}
       {toast&&<div className="toast">{toast}</div>}
     </div>
   );
