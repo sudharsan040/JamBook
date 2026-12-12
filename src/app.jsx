@@ -5848,7 +5848,7 @@ function ShowScreen({ cue, seat, skewRef, className }) {
     return () => cancelAnimationFrame(raf);
   }, []);
   return (
-    <div ref={rootRef} className={className} style={{ background: "#000", position: "relative", overflow: "hidden" }}>
+    <div ref={rootRef} className={className} style={{ background: "#000", overflow: "hidden" }}>
       <img ref={imgRef} alt="" draggable="false" style={{ display: "none", position: "absolute", inset: 0, width: "100%", height: "100%" }}/>
       <div ref={textRef} style={{ display: "none", position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", textAlign: "center", padding: "0 6%", fontWeight: 800, lineHeight: 1.05, textShadow: "0 2px 18px rgba(0,0,0,.35)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}/>
     </div>
@@ -6041,7 +6041,7 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   return (
     <div className="space-y-3 max-w-3xl mx-auto">
       <div className={`${card} flex items-center gap-3`}>
-        <ShowScreen cue={on ? show.cue : null} seat="r1c1" skewRef={SHOW_ZERO_SKEW} className="w-16 h-28 rounded-lg border border-[#2e2e44] flex-shrink-0"/>
+        <ShowScreen cue={on ? show.cue : null} seat="r1c1" skewRef={SHOW_ZERO_SKEW} className="relative w-16 h-28 rounded-lg border border-[#2e2e44] flex-shrink-0"/>
         <div className="flex-1 min-w-0">
           <div className="text-sm font-semibold text-white">{on ? "🔴 Show is LIVE" : "Show is off"}</div>
           <p className="text-xs text-gray-500 mt-0.5">
