@@ -5784,15 +5784,16 @@ function showVisual(cue, prev, now, pos) {
       const cols = (cue.colors && cue.colors.length) ? cue.colors : [cue.color || "#ffffff"];
       const d = dt - showWavePos(cue.dir, pos) * cue.sweep;
       if (d < 0) return prev;
-      const hold = cue.hold || 800;
+      const hold = cue.hold || 800, n = cols.length;
+      const total = (cue.repeat === 0 ? Infinity : Math.max(1, cue.repeat || 1)) * n; // steps before it ends (Infinity = loop)
       const k = Math.floor(d / hold);
-      if (k >= cols.length) {
-        const last = showRgb(cols[cols.length - 1]);
-        if (cue.end === "off") return { bg: showMix(last, [0, 0, 0], Math.min(1, (d - cols.length * hold) / 400)) };
+      if (k >= total) {
+        const last = showRgb(cols[(total - 1) % n]);
+        if (cue.end === "off") return { bg: showMix(last, [0, 0, 0], Math.min(1, (d - total * hold) / 400)) };
         return { bg: last };
       }
-      const from = k === 0 ? prevBg : showRgb(cols[k - 1]);
-      return { bg: showMix(from, showRgb(cols[k]), Math.min(1, (d - k * hold) / 150)) };
+      const from = k === 0 ? prevBg : showRgb(cols[(k - 1) % n]);
+      return { bg: showMix(from, showRgb(cols[k % n]), Math.min(1, (d - k * hold) / 150)) };
     }
     case "beat": {
       const per = 60000 / Math.max(30, cue.bpm || 120);
@@ -6002,6 +6003,8 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   const [waveSel, setWaveSel] = React.useState(0);
   const [waveEnd, setWaveEnd] = React.useState("hold");
   const [sweep, setSweep] = React.useState(3000);
+  const [waveRepeat, setWaveRepeat] = React.useState(1);   // 1 = once, 2/3 = times, 0 = loop until replaced
+  const [mode, setMode] = React.useState("color");
   const [bpm, setBpm] = React.useState(120);
   const [beatSlots, setBeatSlots] = React.useState(SHOW_PRESETS[0].colors);
   const [beatSel, setBeatSel] = React.useState(0);
@@ -6102,29 +6105,29 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   const chip = (active) => `text-xs px-2.5 py-1.5 rounded-lg border transition-all ${active ? "border-amber-500/60 bg-amber-500/10 text-amber-300" : "border-[#2e2e44] text-gray-400 hover:text-gray-200"}`;
   const btn = "text-xs px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-400 hover:bg-amber-600/10 transition-all disabled:opacity-40";
 
-  // A row of color swatches from the list. `selected` rings one of them.
-  const swatches = (onPick, selected, editable) => (
-    <div className="flex flex-wrap items-center gap-2">
-      {palette.map(c => (
-        <div key={c} className="relative">
-          <button onClick={() => onPick(c)} style={{ background: c }} title={c}
-            className={`w-9 h-9 rounded-full border-2 transition-all ${selected === c ? "border-white ring-2 ring-amber-400" : "border-white/20 hover:border-white"}`}/>
-          {editable && editList && palette.length > 1 && (
-            <button onClick={() => removeFromPalette(c)} title="Remove from list"
-              className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black text-[9px] text-gray-300 border border-white/30 hover:text-red-400">✕</button>
-          )}
-        </div>
-      ))}
-    </div>
-  );
+  // One color list for every mode — tapping a color does what the current
+  // mode needs (send it / fill the selected slot / set the text color).
+  const pickColor = (c) => {
+    if (mode === "color") send({ kind: "color", color: c, fade });
+    else if (mode === "wave") assign(waveSlots, setWaveSlots, waveSel, setWaveSel, c);
+    else if (mode === "beat") assign(beatSlots, setBeatSlots, beatSel, setBeatSel, c);
+    else if (mode === "text") setTextColor(c);
+  };
+  const selectedColor = mode === "wave" ? waveSlots[waveSel] : mode === "beat" ? beatSlots[beatSel] : mode === "text" ? textColor : null;
+  const paletteHint = {
+    color: "Tap a color — every screen changes.",
+    wave: "Tap a numbered slot below, then a color here — it fills the slot and moves to the next.",
+    beat: "Tap a numbered slot below, then a color here — it fills the slot and moves to the next.",
+    text: "Tap a color to use for the text.",
+  }[mode];
 
-  // The numbered slots + presets for wave / beat.
+  // Numbered color slots + presets (wave and beat).
   const slotBuilder = (slots, setSlots, sel, setSel) => (
     <div>
       <div className="flex flex-wrap items-center gap-2 mb-2">
         {slots.map((c, i) => (
           <div key={i} className="relative">
-            <button onClick={() => setSel(i)} style={{ background: c }} title={`Color ${i + 1} — tap a color below to change it`}
+            <button onClick={() => setSel(i)} style={{ background: c }} title={`Color ${i + 1} — tap a color in your list to change it`}
               className={`w-11 h-11 rounded-xl border-2 text-left transition-all ${sel === i ? "border-white ring-2 ring-amber-400" : "border-white/20"}`}>
               <span className="text-[10px] font-bold px-1 m-0.5 rounded bg-black/60 text-white inline-block">{i + 1}</span>
             </button>
@@ -6139,9 +6142,7 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
             className="w-11 h-11 rounded-xl border-2 border-dashed border-white/30 text-gray-400 hover:text-white">＋</button>
         )}
       </div>
-      <div className="text-[11px] text-gray-500 mb-1.5">Tap a numbered slot, then a color — it fills the slot and moves to the next.</div>
-      {swatches(c => assign(slots, setSlots, sel, setSel, c), slots[sel], false)}
-      <div className="flex flex-wrap gap-1.5 mt-2">
+      <div className="flex flex-wrap gap-1.5">
         {SHOW_PRESETS.map(p => (
           <button key={p.name} onClick={() => { setSlots(p.colors.slice()); setSel(0); }} className={`${chip(false)} flex items-center gap-1.5`}>
             {p.colors.map(c => <span key={c} style={{ background: c }} className="inline-block w-2.5 h-2.5 rounded-full"/>)}{p.name}
@@ -6168,104 +6169,146 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
           : <button onClick={() => onStart(imgs.map(i => i.url))} className="text-xs px-3 py-2 rounded-lg bg-amber-600/20 border border-amber-500 text-amber-300 hover:bg-amber-600/30 transition-all flex-shrink-0">▶ Start show</button>}
       </div>
 
-      <div className={card}>
-        <div className={head}>🎨 Colors <span className="text-gray-500 font-normal">— tap one, every screen changes</span></div>
-        {swatches(c => send({ kind: "color", color: c, fade }), null, true)}
-        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
-          <input type="color" value={newColor} onChange={e => setNewColor(e.target.value)} className="w-9 h-9 rounded-lg bg-transparent border border-[#2e2e44] cursor-pointer" title="Pick any color"/>
-          <button onClick={() => addToPalette(newColor)} className={btn}>＋ Add to list</button>
-          <button onClick={() => send({ kind: "color", color: newColor, fade })} className={btn}>Send once</button>
-          <button onClick={() => send({ kind: "color", color: "#000000", fade })} className={chip(false)}>⚫ Blackout</button>
-          <button onClick={() => setEditList(e => !e)} className={`${chip(editList)} ml-auto`}>{editList ? "Done" : "Edit list"}</button>
-        </div>
-        <div className="flex items-center gap-1.5 mt-3 text-xs text-gray-500">
-          Fade
-          {[[0, "Instant"], [500, "0.5s"], [1000, "1s"], [2000, "2s"]].map(([v, l]) => (
-            <button key={v} onClick={() => setFade(v)} className={chip(fade === v)}>{l}</button>
-          ))}
-        </div>
+      <div className="flex flex-wrap gap-1.5">
+        {[["color", "🎨 Colors"], ["wave", "🌊 Wave"], ["beat", "🥁 Beat"], ["text", "💬 Text"], ["pics", "🖼 Pictures"]].map(([k, l]) => (
+          <button key={k} onClick={() => setMode(k)}
+            className={`text-sm px-3.5 py-2 rounded-xl border transition-all ${mode === k ? "border-amber-500/70 bg-amber-500/15 text-amber-200 font-semibold" : "border-[#2e2e44] text-gray-400 hover:text-gray-200"}`}>{l}</button>
+        ))}
       </div>
 
-      <div className={card}>
-        <div className={head}>🌊 Wave <span className="text-gray-500 font-normal">— numbered colors sweep across the crowd (as they see it, facing the stage)</span></div>
-        <div className="flex flex-wrap gap-1.5 mb-3">
-          {SHOW_DIRS.map(([k, l]) => <button key={k} onClick={() => setDir(k)} className={chip(dir === k)}>{l}</button>)}
+      {mode !== "pics" && (
+        <div className={card}>
+          <div className={head}>🎨 Your colors <span className="text-gray-500 font-normal">— {paletteHint}</span></div>
+          <div className="flex flex-wrap items-center gap-2">
+            {palette.map(c => (
+              <div key={c} className="relative">
+                <button onClick={() => pickColor(c)} style={{ background: c }} title={c}
+                  className={`w-9 h-9 rounded-full border-2 transition-all ${selectedColor === c ? "border-white ring-2 ring-amber-400" : "border-white/20 hover:border-white"}`}/>
+                {editList && palette.length > 1 && (
+                  <button onClick={() => removeFromPalette(c)} title="Remove from list"
+                    className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black text-[9px] text-gray-300 border border-white/30 hover:text-red-400">✕</button>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+            <input type="color" value={newColor} onChange={e => setNewColor(e.target.value)} className="w-9 h-9 rounded-lg bg-transparent border border-[#2e2e44] cursor-pointer" title="Pick any color"/>
+            <button onClick={() => addToPalette(newColor)} className={btn}>＋ Add to list</button>
+            {mode === "color" && <button onClick={() => send({ kind: "color", color: newColor, fade })} className={btn}>Send once</button>}
+            <button onClick={() => setEditList(e => !e)} className={`${chip(editList)} ml-auto`}>{editList ? "Done" : "Edit list"}</button>
+          </div>
         </div>
-        {slotBuilder(waveSlots, setWaveSlots, waveSel, setWaveSel)}
-        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
-          Speed
-          {[[1500, "Fast"], [3000, "Medium"], [6000, "Slow"]].map(([v, l]) => <button key={v} onClick={() => setSweep(v)} className={chip(sweep === v)}>{l}</button>)}
-          <span className="ml-1">At the end</span>
-          <button onClick={() => setWaveEnd("hold")} className={chip(waveEnd === "hold")}>Keep last color</button>
-          <button onClick={() => setWaveEnd("off")} className={chip(waveEnd === "off")}>Fade to black</button>
-        </div>
-        <button onClick={() => send({ kind: "wave", dir, colors: waveSlots, sweep, hold: Math.round(Math.max(700, Math.min(2500, sweep * 0.45))), end: waveEnd })} className={`${btn} mt-3`}>🌊 Send wave</button>
-      </div>
+      )}
 
-      <div className={card}>
-        <div className={head}>🥁 Beat <span className="text-gray-500 font-normal">— numbered colors follow the tempo</span></div>
-        {slotBuilder(beatSlots, setBeatSlots, beatSel, setBeatSel)}
-        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
-          <input type="number" min="40" max="220" value={bpm} onChange={e => setBpm(Math.max(40, Math.min(220, Number(e.target.value) || 120)))}
-            className="w-16 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> BPM
-          <button onClick={tapTempo} className={btn}>👆 Tap tempo</button>
-          <button onClick={() => setPulse(p => !p)} className={chip(pulse)}>{pulse ? "Pulse" : "Hard cut"}</button>
+      {mode === "color" && (
+        <div className={card}>
+          <div className={head}>Fade</div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-500">
+            {[[0, "Instant"], [500, "0.5s"], [1000, "1s"], [2000, "2s"]].map(([v, l]) => (
+              <button key={v} onClick={() => setFade(v)} className={chip(fade === v)}>{l}</button>
+            ))}
+            <button onClick={() => send({ kind: "color", color: "#000000", fade })} className={`${chip(false)} ml-auto`}>⚫ Blackout</button>
+          </div>
         </div>
-        <button onClick={() => send({ kind: "beat", bpm, colors: beatSlots, pulse })} className={`${btn} mt-3`}>▶ Start beat</button>
-        <span className="text-[11px] text-gray-600 ml-2">any color, wave or picture replaces it</span>
-      </div>
+      )}
 
-      <div className={card}>
-        <div className={head}>💬 Text &amp; countdown <span className="text-gray-500 font-normal">— shown on top; the color, wave or beat keeps running behind</span></div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
-          <input value={textVal} onChange={e => setTextVal(e.target.value)} placeholder="Message for every screen…" maxLength={60}
-            className="flex-1 min-w-[10rem] bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
-          <button disabled={!textVal.trim()} onClick={() => send({ kind: "text", text: textVal.trim(), color: textColor })} className={btn}>Show text</button>
-          <button onClick={() => send({ kind: "clear" })} className={chip(false)}>Clear text</button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
-          Countdown from
-          <input type="number" min="1" max="60" value={secs} onChange={e => setSecs(Math.max(1, Math.min(60, Number(e.target.value) || 10)))}
-            className="w-14 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> s, then
-          <input value={endText} onChange={e => setEndText(e.target.value)} maxLength={20}
-            className="w-28 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
-          <button onClick={() => send({ kind: "countdown", secs, endText, color: textColor, endHold: 4000 })} className={btn}>⏱ Start countdown</button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
-          Text color {swatches(setTextColor, textColor, false)}
-        </div>
-      </div>
-
-      <div className={card}>
-        <div className={head}>🖼 Pictures <span className="text-gray-500 font-normal">— shrunk to ~150 KB each; preload them so the show never waits</span></div>
-        {imgErr && <p className="text-xs text-amber-400 mb-2">{imgErr}</p>}
-        <div className="flex flex-wrap items-center gap-2 mb-3">
-          <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={e => addFiles(e.target.files)}/>
-          <button disabled={imgBusy || !!imgErr} onClick={() => fileRef.current && fileRef.current.click()} className={btn}>{imgBusy ? "Shrinking & uploading…" : "＋ Add pictures"}</button>
-          <button disabled={!imgs.length} onClick={() => onPreload(imgs.map(i => i.url))} className={btn}>⬇ Preload to all phones</button>
-          <button disabled={!imgs.length} onClick={clearImgs} className="text-xs px-3 py-1.5 rounded-lg border border-[#2e2e44] text-gray-500 hover:text-red-400 hover:border-red-500/40 transition-all disabled:opacity-40">Clear all</button>
-          <span className="flex items-center gap-1.5 text-xs text-gray-500 ml-auto">
-            <button onClick={() => setFit("cover")} className={chip(fit === "cover")}>Fill</button>
-            <button onClick={() => setFit("contain")} className={chip(fit === "contain")}>Fit</button>
-          </span>
-        </div>
-        {imgs.length === 0
-          ? <p className="text-xs text-gray-600">No pictures yet.</p>
-          : (
-            <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
-              {imgs.map(i => (
-                <div key={i.path} className="relative group">
-                  <button onClick={() => send({ kind: "image", url: i.url, fit, bg: "#000000" })} title="Show this picture"
-                    className="block w-full aspect-[9/16] rounded-lg overflow-hidden border border-[#2e2e44] hover:border-amber-400 transition-all">
-                    <img src={i.url} alt="" loading="lazy" className="w-full h-full object-cover"/>
-                  </button>
-                  <button onClick={() => removeImg(i.path)} title="Delete" className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-gray-300 text-[10px] hover:text-red-400">✕</button>
-                </div>
-              ))}
+      {mode === "wave" && (
+        <div className={card}>
+          <div className={head}>🌊 Wave <span className="text-gray-500 font-normal">— numbered colors sweep across the crowd (as they see it, facing the stage)</span></div>
+          <div className="flex flex-wrap gap-1.5 mb-3">
+            {SHOW_DIRS.map(([k, l]) => <button key={k} onClick={() => setDir(k)} className={chip(dir === k)}>{l}</button>)}
+          </div>
+          {slotBuilder(waveSlots, setWaveSlots, waveSel, setWaveSel)}
+          <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+            Speed
+            {[[1500, "Fast"], [3000, "Medium"], [6000, "Slow"]].map(([v, l]) => <button key={v} onClick={() => setSweep(v)} className={chip(sweep === v)}>{l}</button>)}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-gray-500">
+            Repeat the pattern
+            {[[1, "Once"], [2, "×2"], [3, "×3"], [0, "Loop"]].map(([v, l]) => <button key={v} onClick={() => setWaveRepeat(v)} className={chip(waveRepeat === v)}>{l}</button>)}
+          </div>
+          {waveRepeat !== 0 && (
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-gray-500">
+              At the end
+              <button onClick={() => setWaveEnd("hold")} className={chip(waveEnd === "hold")}>Keep last color</button>
+              <button onClick={() => setWaveEnd("off")} className={chip(waveEnd === "off")}>Fade to black</button>
             </div>
           )}
-        <p className="text-[11px] text-gray-600 mt-2">Phones that join late fetch the pictures when the show starts. Preload ahead of time to be safe.</p>
-      </div>
+          {waveRepeat === 0 && <p className="text-[11px] text-gray-600 mt-2">Loop keeps going until you send another color, wave, beat or picture.</p>}
+          <button onClick={() => send({ kind: "wave", dir, colors: waveSlots, sweep, hold: Math.round(Math.max(700, Math.min(2500, sweep * 0.45))), end: waveEnd, repeat: waveRepeat })} className={`${btn} mt-3`}>🌊 Send wave</button>
+        </div>
+      )}
+
+      {mode === "beat" && (
+        <div className={card}>
+          <div className={head}>🥁 Beat <span className="text-gray-500 font-normal">— numbered colors follow the tempo</span></div>
+          {slotBuilder(beatSlots, setBeatSlots, beatSel, setBeatSel)}
+          <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+            <input type="number" min="40" max="220" value={bpm} onChange={e => setBpm(Math.max(40, Math.min(220, Number(e.target.value) || 120)))}
+              className="w-16 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> BPM
+            <button onClick={tapTempo} className={btn}>👆 Tap tempo</button>
+            <button onClick={() => setPulse(p => !p)} className={chip(pulse)}>{pulse ? "Pulse" : "Hard cut"}</button>
+          </div>
+          <button onClick={() => send({ kind: "beat", bpm, colors: beatSlots, pulse })} className={`${btn} mt-3`}>▶ Start beat</button>
+          <span className="text-[11px] text-gray-600 ml-2">any color, wave or picture replaces it</span>
+        </div>
+      )}
+
+      {mode === "text" && (
+        <div className={card}>
+          <div className={head}>💬 Text &amp; countdown <span className="text-gray-500 font-normal">— shown on top; the color, wave or beat keeps running behind</span></div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+            <span className="flex items-center gap-1.5">Text color <span style={{ background: textColor }} className="inline-block w-5 h-5 rounded-full border border-white/40"/></span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+            <input value={textVal} onChange={e => setTextVal(e.target.value)} placeholder="Message for every screen…" maxLength={60}
+              className="flex-1 min-w-[10rem] bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
+            <button disabled={!textVal.trim()} onClick={() => send({ kind: "text", text: textVal.trim(), color: textColor })} className={btn}>Show text</button>
+            <button onClick={() => send({ kind: "clear" })} className={chip(false)}>Clear text</button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+            Countdown from
+            <input type="number" min="1" max="60" value={secs} onChange={e => setSecs(Math.max(1, Math.min(60, Number(e.target.value) || 10)))}
+              className="w-14 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> s, then
+            <input value={endText} onChange={e => setEndText(e.target.value)} maxLength={20}
+              className="w-28 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
+            <button onClick={() => send({ kind: "countdown", secs, endText, color: textColor, endHold: 4000 })} className={btn}>⏱ Start countdown</button>
+          </div>
+        </div>
+      )}
+
+      {mode === "pics" && (
+        <div className={card}>
+          <div className={head}>🖼 Pictures <span className="text-gray-500 font-normal">— shrunk to ~150 KB each; preload them so the show never waits</span></div>
+          {imgErr && <p className="text-xs text-amber-400 mb-2">{imgErr}</p>}
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={e => addFiles(e.target.files)}/>
+            <button disabled={imgBusy || !!imgErr} onClick={() => fileRef.current && fileRef.current.click()} className={btn}>{imgBusy ? "Shrinking & uploading…" : "＋ Add pictures"}</button>
+            <button disabled={!imgs.length} onClick={() => onPreload(imgs.map(i => i.url))} className={btn}>⬇ Preload to all phones</button>
+            <button disabled={!imgs.length} onClick={clearImgs} className="text-xs px-3 py-1.5 rounded-lg border border-[#2e2e44] text-gray-500 hover:text-red-400 hover:border-red-500/40 transition-all disabled:opacity-40">Clear all</button>
+            <span className="flex items-center gap-1.5 text-xs text-gray-500 ml-auto">
+              <button onClick={() => setFit("cover")} className={chip(fit === "cover")}>Fill</button>
+              <button onClick={() => setFit("contain")} className={chip(fit === "contain")}>Fit</button>
+            </span>
+          </div>
+          {imgs.length === 0
+            ? <p className="text-xs text-gray-600">No pictures yet.</p>
+            : (
+              <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+                {imgs.map(i => (
+                  <div key={i.path} className="relative group">
+                    <button onClick={() => send({ kind: "image", url: i.url, fit, bg: "#000000" })} title="Show this picture"
+                      className="block w-full aspect-[9/16] rounded-lg overflow-hidden border border-[#2e2e44] hover:border-amber-400 transition-all">
+                      <img src={i.url} alt="" loading="lazy" className="w-full h-full object-cover"/>
+                    </button>
+                    <button onClick={() => removeImg(i.path)} title="Delete" className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-gray-300 text-[10px] hover:text-red-400">✕</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          <p className="text-[11px] text-gray-600 mt-2">Phones that join late fetch the pictures when the show starts. Preload ahead of time to be safe.</p>
+        </div>
+      )}
     </div>
   );
 }
