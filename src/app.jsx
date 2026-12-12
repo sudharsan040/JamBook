@@ -5708,8 +5708,8 @@ function RequestSongPage({ token }) {
 const SHOW_LEAD_MS = 700;            // a cue fires this long after it is sent, so slow phones receive it first
 const SHOW_BUCKET = "show-images";   // Supabase Storage bucket (see README for the SQL)
 const SHOW_MAX_IMAGES = 12;
-const SHOW_PALETTE = ["#ff2d2d", "#ff8a00", "#ffd400", "#22c55e", "#00e5ff", "#2563ff", "#a855f7", "#ff3ea5", "#ffffff", "#ffd9a0"];
-const SHOW_BEAT_PALETTES = [
+const SHOW_PALETTE = ["#ff2d2d", "#2563ff", "#22c55e", "#ffd400", "#ff3ea5", "#ffffff"]; // starting list — editable in the Show tab
+const SHOW_PRESETS = [
   { name: "Fire",     colors: ["#ff2d2d", "#ff8a00", "#ffd400"] },
   { name: "Ocean",    colors: ["#2563ff", "#00e5ff", "#ffffff"] },
   { name: "Party",    colors: ["#ff3ea5", "#a855f7", "#00e5ff"] },
@@ -5762,7 +5762,12 @@ const showRgb = (hex) => {
 };
 const showMix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
 
-// What a phone at `pos` should be showing at host-time `now` for this cue.
+// Text and countdowns are an overlay layer on top of whatever background cue
+// (color / wave / beat / picture) is running; everything else is background.
+const showLayerOf = (cue) => (cue && (cue.kind === "text" || cue.kind === "countdown" || cue.kind === "clear")) ? "overlay" : "bg";
+
+// What a phone at `pos` should be showing at host-time `now` for this
+// background cue.
 function showVisual(cue, prev, now, pos) {
   const dt = now - cue.at;
   if (dt < 0) return prev;
@@ -5773,10 +5778,21 @@ function showVisual(cue, prev, now, pos) {
       return { bg: showMix(prevBg, showRgb(cue.color), f) };
     }
     case "wave": {
+      // The wave front reaches this phone at `d = 0`; then it steps through
+      // the numbered colors, one every `hold` ms, and stays on the last one
+      // (or fades to black when end === "off").
+      const cols = (cue.colors && cue.colors.length) ? cue.colors : [cue.color || "#ffffff"];
       const d = dt - showWavePos(cue.dir, pos) * cue.sweep;
       if (d < 0) return prev;
-      if (d < cue.hold) return { bg: showMix(prevBg, showRgb(cue.color), Math.min(1, d / 120)) };
-      return { bg: showMix(showRgb(cue.color), showRgb(cue.bg), Math.min(1, (d - cue.hold) / 300)) };
+      const hold = cue.hold || 800;
+      const k = Math.floor(d / hold);
+      if (k >= cols.length) {
+        const last = showRgb(cols[cols.length - 1]);
+        if (cue.end === "off") return { bg: showMix(last, [0, 0, 0], Math.min(1, (d - cols.length * hold) / 400)) };
+        return { bg: last };
+      }
+      const from = k === 0 ? prevBg : showRgb(cols[k - 1]);
+      return { bg: showMix(from, showRgb(cols[k]), Math.min(1, (d - k * hold) / 150)) };
     }
     case "beat": {
       const per = 60000 / Math.max(30, cue.bpm || 120);
@@ -5786,23 +5802,34 @@ function showVisual(cue, prev, now, pos) {
     }
     case "image":
       return { bg: showRgb(cue.bg), img: cue.url, fit: cue.fit };
-    case "text":
-      return { bg: showRgb(cue.bg), text: cue.text, tc: cue.color };
-    case "countdown": {
-      const left = cue.secs * 1000 - dt;
-      if (left > 0) return { bg: showRgb(cue.bg), text: String(Math.ceil(left / 1000)), tc: cue.color, big: true };
-      return { bg: showRgb(cue.endBg || cue.bg), text: cue.endText || "", tc: cue.color };
-    }
     default:
       return prev;
   }
 }
 
+// The text layer: null = nothing on screen.
+function showOverlayVisual(cue, prev, now) {
+  if (!cue) return null;
+  const dt = now - cue.at;
+  if (dt < 0) return prev;
+  if (cue.kind === "text") return cue.text ? { text: cue.text, tc: cue.color } : null;
+  if (cue.kind === "countdown") {
+    const left = cue.secs * 1000 - dt;
+    if (left > 0) return { text: String(Math.ceil(left / 1000)), tc: cue.color, big: true };
+    if (cue.endHold && -left > cue.endHold) return null;
+    return cue.endText ? { text: cue.endText, tc: cue.color } : null;
+  }
+  return null; // "clear"
+}
+
 // Draws the current cue. Updates the DOM straight from requestAnimationFrame
 // instead of React state, so 60fps beats don't re-render anything.
-function ShowScreen({ cue, seat, skewRef, className }) {
+function ShowScreen({ cue, overlay, seat, skewRef, className }) {
   const rootRef = React.useRef(null), imgRef = React.useRef(null), textRef = React.useRef(null);
-  const st = React.useRef({ cue: null, prev: { bg: [0, 0, 0] }, last: { bg: [0, 0, 0] } });
+  const st = React.useRef({
+    cue: null, prev: { bg: [0, 0, 0] }, last: { bg: [0, 0, 0] },
+    ov: null, ovPrev: null, ovLast: null,
+  });
   const pos = React.useMemo(() => showSeatPos(seat), [seat]);
   const posRef = React.useRef(pos);
   posRef.current = pos;
@@ -5813,6 +5840,12 @@ function ShowScreen({ cue, seat, skewRef, className }) {
     s.cue = cue;
   }, [cue]);
   React.useEffect(() => {
+    const s = st.current;
+    if (!overlay || (s.ov && s.ov.sid === overlay.sid && s.ov.n === overlay.n)) return;
+    s.ovPrev = s.ovLast;
+    s.ov = overlay;
+  }, [overlay]);
+  React.useEffect(() => {
     let raf;
     const draw = () => {
       const s = st.current, root = rootRef.current;
@@ -5820,6 +5853,8 @@ function ShowScreen({ cue, seat, skewRef, className }) {
         const now = Date.now() - ((skewRef && skewRef.current) || 0);
         const v = s.cue ? showVisual(s.cue, s.prev, now, posRef.current) : s.prev;
         s.last = v;
+        const o = s.ov ? showOverlayVisual(s.ov, s.ovPrev, now) : null;
+        s.ovLast = o;
         const [r, g, b] = v.bg;
         root.style.background = `rgb(${r | 0},${g | 0},${b | 0})`;
         const im = imgRef.current;
@@ -5832,12 +5867,12 @@ function ShowScreen({ cue, seat, skewRef, className }) {
         }
         const tx = textRef.current;
         if (tx) {
-          if (v.text) {
-            if (tx.textContent !== v.text) tx.textContent = v.text;
-            const w = root.clientWidth || 300, n = v.text.length;
-            const k = v.big ? 0.5 : n <= 8 ? 0.16 : n <= 20 ? 0.11 : 0.075;
+          if (o && o.text) {
+            if (tx.textContent !== o.text) tx.textContent = o.text;
+            const w = root.clientWidth || 300, n = o.text.length;
+            const k = o.big ? 0.5 : n <= 8 ? 0.16 : n <= 20 ? 0.11 : 0.075;
             tx.style.fontSize = Math.max(12, w * k) + "px";
-            tx.style.color = v.tc || "#fff";
+            tx.style.color = o.tc || "#fff";
             tx.style.display = "flex";
           } else tx.style.display = "none";
         }
@@ -5850,7 +5885,7 @@ function ShowScreen({ cue, seat, skewRef, className }) {
   return (
     <div ref={rootRef} className={className} style={{ background: "#000", overflow: "hidden" }}>
       <img ref={imgRef} alt="" draggable="false" style={{ display: "none", position: "absolute", inset: 0, width: "100%", height: "100%" }}/>
-      <div ref={textRef} style={{ display: "none", position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", textAlign: "center", padding: "0 6%", fontWeight: 800, lineHeight: 1.05, textShadow: "0 2px 18px rgba(0,0,0,.35)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}/>
+      <div ref={textRef} style={{ display: "none", position: "absolute", inset: 0, alignItems: "center", justifyContent: "center", textAlign: "center", padding: "0 6%", fontWeight: 800, lineHeight: 1.05, textShadow: "0 0 14px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.6)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}/>
     </div>
   );
 }
@@ -5917,8 +5952,8 @@ function ShowAudience({ show, skewRef, onLeave }) {
   }
   return (
     <div className="fixed inset-0 z-[300] bg-black">
-      <ShowScreen cue={show.cue} seat={seat} skewRef={skewRef} className="absolute inset-0"/>
-      {!show.cue && (
+      <ShowScreen cue={show.cue} overlay={show.overlay} seat={seat} skewRef={skewRef} className="absolute inset-0"/>
+      {!show.cue && !show.overlay && (
         <div className="absolute inset-0 flex items-center justify-center text-white/50 text-sm pointer-events-none">✨ Waiting for the first cue…</div>
       )}
       <button onClick={onLeave} className="absolute top-3 left-3 text-white/30 hover:text-white/80 text-xs px-2 py-1 rounded-lg border border-white/20">✕ Leave</button>
@@ -5953,18 +5988,26 @@ async function showCompressImage(file) {
 // The host's control pad (the ✨ Show tab inside a folder).
 function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload, showToast }) {
   const on = !!(show && show.on);
+  // The color list — small by default, and yours to edit (kept on this device).
+  const [palette, setPaletteState] = React.useState(() => {
+    const p = LS.get("jb_show_palette", null);
+    return Array.isArray(p) && p.length ? p : SHOW_PALETTE;
+  });
+  const setPalette = (p) => { setPaletteState(p); LS.set("jb_show_palette", p); };
+  const [editList, setEditList] = React.useState(false);
+  const [newColor, setNewColor] = React.useState("#ff8a00");
   const [fade, setFade] = React.useState(500);
-  const [color, setColor] = React.useState("#ff2d2d");
   const [dir, setDir] = React.useState("ltr");
-  const [waveColor, setWaveColor] = React.useState("#00e5ff");
-  const [waveBg, setWaveBg] = React.useState("#000000");
+  const [waveSlots, setWaveSlots] = React.useState(["#00e5ff", "#ff3ea5"]);
+  const [waveSel, setWaveSel] = React.useState(0);
+  const [waveEnd, setWaveEnd] = React.useState("hold");
   const [sweep, setSweep] = React.useState(3000);
   const [bpm, setBpm] = React.useState(120);
-  const [palIdx, setPalIdx] = React.useState(0);
+  const [beatSlots, setBeatSlots] = React.useState(SHOW_PRESETS[0].colors);
+  const [beatSel, setBeatSel] = React.useState(0);
   const [pulse, setPulse] = React.useState(true);
   const [textVal, setTextVal] = React.useState("");
   const [textColor, setTextColor] = React.useState("#ffffff");
-  const [textBg, setTextBg] = React.useState("#000000");
   const [secs, setSecs] = React.useState(10);
   const [endText, setEndText] = React.useState("GO! 🎉");
   const [fit, setFit] = React.useState("cover");
@@ -5975,6 +6018,27 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   const fileRef = React.useRef(null);
 
   const send = (cue) => { if (!on) { showToast("Start the show first"); return; } onCue(cue); };
+
+  const addToPalette = (c) => {
+    if (palette.includes(c)) { showToast("That color is already in the list"); return; }
+    if (palette.length >= 14) { showToast("The list is full — remove one first"); return; }
+    setPalette([...palette, c]);
+  };
+  const removeFromPalette = (c) => { if (palette.length > 1) setPalette(palette.filter(x => x !== c)); };
+
+  // Numbered color slots (wave + beat): tap a slot, then tap a color to put in it.
+  const assign = (slots, setSlots, sel, setSel, c) => {
+    const next = slots.slice(); next[sel] = c; setSlots(next);
+    if (sel < next.length - 1) setSel(sel + 1);
+  };
+  const addSlot = (slots, setSlots, setSel) => {
+    if (slots.length >= 6) return;
+    setSlots([...slots, palette[slots.length % palette.length]]); setSel(slots.length);
+  };
+  const removeSlot = (slots, setSlots, sel, setSel) => {
+    if (slots.length <= 1) return;
+    setSlots(slots.filter((_, i) => i !== sel)); setSel(Math.max(0, sel - 1));
+  };
 
   const refreshImages = async () => {
     if (!sb || !user?.id) return;
@@ -6038,10 +6102,59 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
   const chip = (active) => `text-xs px-2.5 py-1.5 rounded-lg border transition-all ${active ? "border-amber-500/60 bg-amber-500/10 text-amber-300" : "border-[#2e2e44] text-gray-400 hover:text-gray-200"}`;
   const btn = "text-xs px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-400 hover:bg-amber-600/10 transition-all disabled:opacity-40";
 
+  // A row of color swatches from the list. `selected` rings one of them.
+  const swatches = (onPick, selected, editable) => (
+    <div className="flex flex-wrap items-center gap-2">
+      {palette.map(c => (
+        <div key={c} className="relative">
+          <button onClick={() => onPick(c)} style={{ background: c }} title={c}
+            className={`w-9 h-9 rounded-full border-2 transition-all ${selected === c ? "border-white ring-2 ring-amber-400" : "border-white/20 hover:border-white"}`}/>
+          {editable && editList && palette.length > 1 && (
+            <button onClick={() => removeFromPalette(c)} title="Remove from list"
+              className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black text-[9px] text-gray-300 border border-white/30 hover:text-red-400">✕</button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
+  // The numbered slots + presets for wave / beat.
+  const slotBuilder = (slots, setSlots, sel, setSel) => (
+    <div>
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        {slots.map((c, i) => (
+          <div key={i} className="relative">
+            <button onClick={() => setSel(i)} style={{ background: c }} title={`Color ${i + 1} — tap a color below to change it`}
+              className={`w-11 h-11 rounded-xl border-2 text-left transition-all ${sel === i ? "border-white ring-2 ring-amber-400" : "border-white/20"}`}>
+              <span className="text-[10px] font-bold px-1 m-0.5 rounded bg-black/60 text-white inline-block">{i + 1}</span>
+            </button>
+            {sel === i && slots.length > 1 && (
+              <button onClick={() => removeSlot(slots, setSlots, sel, setSel)} title="Remove this color"
+                className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black text-[9px] text-gray-300 border border-white/30 hover:text-red-400">✕</button>
+            )}
+          </div>
+        ))}
+        {slots.length < 6 && (
+          <button onClick={() => addSlot(slots, setSlots, setSel)} title="Add another color"
+            className="w-11 h-11 rounded-xl border-2 border-dashed border-white/30 text-gray-400 hover:text-white">＋</button>
+        )}
+      </div>
+      <div className="text-[11px] text-gray-500 mb-1.5">Tap a numbered slot, then a color — it fills the slot and moves to the next.</div>
+      {swatches(c => assign(slots, setSlots, sel, setSel, c), slots[sel], false)}
+      <div className="flex flex-wrap gap-1.5 mt-2">
+        {SHOW_PRESETS.map(p => (
+          <button key={p.name} onClick={() => { setSlots(p.colors.slice()); setSel(0); }} className={`${chip(false)} flex items-center gap-1.5`}>
+            {p.colors.map(c => <span key={c} style={{ background: c }} className="inline-block w-2.5 h-2.5 rounded-full"/>)}{p.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-3 max-w-3xl mx-auto">
       <div className={`${card} flex items-center gap-3`}>
-        <ShowScreen cue={on ? show.cue : null} seat="r1c1" skewRef={SHOW_ZERO_SKEW} className="relative w-16 h-28 rounded-lg border border-[#2e2e44] flex-shrink-0"/>
+        <ShowScreen cue={on ? show.cue : null} overlay={on ? show.overlay : null} seat="r1c1" skewRef={SHOW_ZERO_SKEW} className="relative w-16 h-28 rounded-lg border border-[#2e2e44] flex-shrink-0"/>
         <div className="flex-1 min-w-0">
           <div className="text-sm font-semibold text-white">{on ? "🔴 Show is LIVE" : "Show is off"}</div>
           <p className="text-xs text-gray-500 mt-0.5">
@@ -6057,14 +6170,13 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
 
       <div className={card}>
         <div className={head}>🎨 Colors <span className="text-gray-500 font-normal">— tap one, every screen changes</span></div>
-        <div className="flex flex-wrap items-center gap-2">
-          {SHOW_PALETTE.map(c => (
-            <button key={c} onClick={() => { setColor(c); send({ kind: "color", color: c, fade }); }}
-              style={{ background: c }} className="w-9 h-9 rounded-full border-2 border-white/20 hover:border-white transition-all" title={c}/>
-          ))}
-          <button onClick={() => send({ kind: "color", color: "#000000", fade })} className="w-9 h-9 rounded-full border-2 border-white/30 bg-black text-[10px] text-gray-400" title="Blackout">off</button>
-          <input type="color" value={color} onChange={e => setColor(e.target.value)} className="w-9 h-9 rounded-lg bg-transparent border border-[#2e2e44] cursor-pointer" title="Pick any color"/>
-          <button onClick={() => send({ kind: "color", color, fade })} className={btn}>Send</button>
+        {swatches(c => send({ kind: "color", color: c, fade }), null, true)}
+        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+          <input type="color" value={newColor} onChange={e => setNewColor(e.target.value)} className="w-9 h-9 rounded-lg bg-transparent border border-[#2e2e44] cursor-pointer" title="Pick any color"/>
+          <button onClick={() => addToPalette(newColor)} className={btn}>＋ Add to list</button>
+          <button onClick={() => send({ kind: "color", color: newColor, fade })} className={btn}>Send once</button>
+          <button onClick={() => send({ kind: "color", color: "#000000", fade })} className={chip(false)}>⚫ Blackout</button>
+          <button onClick={() => setEditList(e => !e)} className={`${chip(editList)} ml-auto`}>{editList ? "Done" : "Edit list"}</button>
         </div>
         <div className="flex items-center gap-1.5 mt-3 text-xs text-gray-500">
           Fade
@@ -6075,47 +6187,41 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
       </div>
 
       <div className={card}>
-        <div className={head}>🌊 Wave <span className="text-gray-500 font-normal">— sweeps across the crowd (as they see it, facing the stage)</span></div>
-        <div className="flex flex-wrap gap-1.5">
+        <div className={head}>🌊 Wave <span className="text-gray-500 font-normal">— numbered colors sweep across the crowd (as they see it, facing the stage)</span></div>
+        <div className="flex flex-wrap gap-1.5 mb-3">
           {SHOW_DIRS.map(([k, l]) => <button key={k} onClick={() => setDir(k)} className={chip(dir === k)}>{l}</button>)}
         </div>
-        <div className="flex flex-wrap items-center gap-3 mt-3 text-xs text-gray-500">
-          <label className="flex items-center gap-1.5">Wave <input type="color" value={waveColor} onChange={e => setWaveColor(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]"/></label>
-          <label className="flex items-center gap-1.5">Then <input type="color" value={waveBg} onChange={e => setWaveBg(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]"/></label>
-          <span className="flex items-center gap-1.5">Speed
-            {[[1500, "Fast"], [3000, "Medium"], [6000, "Slow"]].map(([v, l]) => <button key={v} onClick={() => setSweep(v)} className={chip(sweep === v)}>{l}</button>)}
-          </span>
-          <button onClick={() => send({ kind: "wave", dir, color: waveColor, bg: waveBg, sweep, hold: Math.max(700, sweep / 3) })} className={btn}>🌊 Send wave</button>
+        {slotBuilder(waveSlots, setWaveSlots, waveSel, setWaveSel)}
+        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+          Speed
+          {[[1500, "Fast"], [3000, "Medium"], [6000, "Slow"]].map(([v, l]) => <button key={v} onClick={() => setSweep(v)} className={chip(sweep === v)}>{l}</button>)}
+          <span className="ml-1">At the end</span>
+          <button onClick={() => setWaveEnd("hold")} className={chip(waveEnd === "hold")}>Keep last color</button>
+          <button onClick={() => setWaveEnd("off")} className={chip(waveEnd === "off")}>Fade to black</button>
         </div>
+        <button onClick={() => send({ kind: "wave", dir, colors: waveSlots, sweep, hold: Math.round(Math.max(700, Math.min(2500, sweep * 0.45))), end: waveEnd })} className={`${btn} mt-3`}>🌊 Send wave</button>
       </div>
 
       <div className={card}>
-        <div className={head}>🥁 Beat <span className="text-gray-500 font-normal">— colors follow the tempo</span></div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+        <div className={head}>🥁 Beat <span className="text-gray-500 font-normal">— numbered colors follow the tempo</span></div>
+        {slotBuilder(beatSlots, setBeatSlots, beatSel, setBeatSel)}
+        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
           <input type="number" min="40" max="220" value={bpm} onChange={e => setBpm(Math.max(40, Math.min(220, Number(e.target.value) || 120)))}
             className="w-16 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> BPM
           <button onClick={tapTempo} className={btn}>👆 Tap tempo</button>
           <button onClick={() => setPulse(p => !p)} className={chip(pulse)}>{pulse ? "Pulse" : "Hard cut"}</button>
         </div>
-        <div className="flex flex-wrap gap-1.5 mt-2">
-          {SHOW_BEAT_PALETTES.map((p, i) => (
-            <button key={p.name} onClick={() => setPalIdx(i)} className={`${chip(palIdx === i)} flex items-center gap-1.5`}>
-              {p.colors.map(c => <span key={c} style={{ background: c }} className="inline-block w-2.5 h-2.5 rounded-full"/>)}{p.name}
-            </button>
-          ))}
-        </div>
-        <button onClick={() => send({ kind: "beat", bpm, colors: SHOW_BEAT_PALETTES[palIdx].colors, pulse })} className={`${btn} mt-3`}>▶ Start beat</button>
-        <span className="text-[11px] text-gray-600 ml-2">any other button replaces it</span>
+        <button onClick={() => send({ kind: "beat", bpm, colors: beatSlots, pulse })} className={`${btn} mt-3`}>▶ Start beat</button>
+        <span className="text-[11px] text-gray-600 ml-2">any color, wave or picture replaces it</span>
       </div>
 
       <div className={card}>
-        <div className={head}>💬 Text &amp; countdown</div>
+        <div className={head}>💬 Text &amp; countdown <span className="text-gray-500 font-normal">— shown on top; the color, wave or beat keeps running behind</span></div>
         <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
           <input value={textVal} onChange={e => setTextVal(e.target.value)} placeholder="Message for every screen…" maxLength={60}
             className="flex-1 min-w-[10rem] bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
-          <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]" title="Text color"/>
-          <input type="color" value={textBg} onChange={e => setTextBg(e.target.value)} className="w-8 h-8 rounded bg-transparent border border-[#2e2e44]" title="Background"/>
-          <button disabled={!textVal.trim()} onClick={() => send({ kind: "text", text: textVal.trim(), color: textColor, bg: textBg })} className={btn}>Show text</button>
+          <button disabled={!textVal.trim()} onClick={() => send({ kind: "text", text: textVal.trim(), color: textColor })} className={btn}>Show text</button>
+          <button onClick={() => send({ kind: "clear" })} className={chip(false)}>Clear text</button>
         </div>
         <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
           Countdown from
@@ -6123,7 +6229,10 @@ function ShowPanel({ user, show, viewerCount, onStart, onStop, onCue, onPreload,
             className="w-14 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2 py-1.5 text-gray-200 text-sm"/> s, then
           <input value={endText} onChange={e => setEndText(e.target.value)} maxLength={20}
             className="w-28 bg-[#1a1a2e] border border-[#2e2e44] rounded-lg px-2.5 py-1.5 text-gray-200 text-sm"/>
-          <button onClick={() => send({ kind: "countdown", secs, endText, color: textColor, bg: textBg, endBg: "#000000" })} className={btn}>⏱ Start countdown</button>
+          <button onClick={() => send({ kind: "countdown", secs, endText, color: textColor, endHold: 4000 })} className={btn}>⏱ Start countdown</button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mt-3 text-xs text-gray-500">
+          Text color {swatches(setTextColor, textColor, false)}
         </div>
       </div>
 
@@ -7193,11 +7302,16 @@ function App() {
       setAudShow(prev => {
         if (!inc || !inc.on) return prev.on ? { on: false } : prev;
         if (endedSidsRef.current.has(inc.sid)) return prev;
+        // Background and text are two layers with their own ordering, so a
+        // late text cue never overwrites a newer background (or vice versa).
+        const newer = (cur, next) => next && (!cur || (next.n || 0) > (cur.n || 0));
         if (prev.on && prev.sid === inc.sid) {
-          if ((inc.n || 0) <= (prev.n || 0)) return prev;
-          return { ...prev, n: inc.n, cue: inc.cue, images: inc.images || prev.images };
+          const cue = newer(prev.cue, inc.cue) ? inc.cue : prev.cue;
+          const overlay = newer(prev.overlay, inc.overlay) ? inc.overlay : prev.overlay;
+          if (cue === prev.cue && overlay === prev.overlay) return prev;
+          return { ...prev, cue, overlay };
         }
-        return { on: true, sid: inc.sid, n: inc.n || 0, cue: inc.cue || null, images: inc.images || [], startedAt: Date.now() };
+        return { on: true, sid: inc.sid, cue: inc.cue || null, overlay: inc.overlay || null, images: inc.images || [], startedAt: Date.now() };
       });
     };
     channel
@@ -7296,7 +7410,7 @@ function App() {
         // line up across the crowd even if device clocks are a bit off.
         const sample = Date.now() - c.t;
         skewRef.current = skewRef.current == null ? sample : Math.min(skewRef.current, sample);
-        applyShow({ on: true, sid: c.sid, n: c.n, cue: c, images: payload.images });
+        applyShow({ on: true, sid: c.sid, images: payload.images, ...(showLayerOf(c) === "overlay" ? { overlay: c } : { cue: c }) });
       })
       .on("broadcast", { event: "show_stop" }, ({ payload }) => {
         if (isBroadcastingRef.current) return;
@@ -7441,7 +7555,7 @@ function App() {
     if (!cur?.on) return;
     const t = Date.now();
     const full = { ...cue, sid: cur.sid, n: (cur.n || 0) + 1, t, at: t + SHOW_LEAD_MS };
-    commitHostShow({ ...cur, n: full.n, cue: full });
+    commitHostShow({ ...cur, n: full.n, ...(showLayerOf(full) === "overlay" ? { overlay: full } : { cue: full }) });
     broadcastChannelRef.current?.send({ type: "broadcast", event: "show_cue", payload: { cue: full } });
     hostTrackSoon();
   };
